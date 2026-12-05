@@ -1,0 +1,15 @@
+{
+  "name": "安科阅读器",
+  "short_name": "安科阅读",
+  "description": "把 NGA 安科里楼主的正文当章节读，把其他用户的回复当评论。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f7f5f1",
+  "theme_color": "#f7f5f1",
+  "icons": [
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}
