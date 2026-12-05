@@ -1,0 +1,30 @@
+node_modules/
+data/
+shots/
+dist/*.apk
+.toolchain/
+*.log
+.DS_Store
+Thumbs.db
+
+# Android 构建产物与本机配置
+android/build/
+android/app/build/
+android/.gradle/
+android/local.properties
+android/keystore.properties
+android/keystore/
+
+# 参考实现（anke-shelf 源码与发行包），不进版本库
+_ref/
+*.zip
+*.apk
+
+# 会话恢复/临时产物（可随时重建，不入库）
+.tmp-digest/
+.tmp-run/
+
+.backup/
+
+# adb backup �������ڲֿ�������ύ��
+*.ab
