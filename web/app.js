@@ -1,0 +1,2409 @@
+// 安科阅读器 · 前端
+// 阅读模型：楼主楼层 = 章节正文；其他用户楼层 = 章末评论（可折叠）。
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+
+const esc = (s = '') =>
+  String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/* ============================================================ 设置 */
+
+const SETTINGS_KEY = 'anke.settings.v1';
+const DEFAULTS = { fs: 17, lh: 19, pg: 9, width: 1, font: 'sans', theme: 'light', commentsOpen: false, merge: true, autoFlow: false, autoUpdate: true, font: 'system' };
+
+let S = Object.assign({}, DEFAULTS, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
+
+// 1.8.2 起默认「系统字体」：老用户如果还是默认的黑体，迁移一次（选过宋体的不动）
+if (!localStorage.getItem('anke.font.v1')) {
+  if (S.font === 'sans') S.font = 'system';
+  localStorage.setItem('anke.font.v1', '1');
+}
+
+const WIDTHS = ['32em', '36em', '44em'];
+
+/** 四套主题的背景色，原生端的状态栏/导航栏也照这个染。 */
+const THEME_BG = { light: '#f7f5f1', sepia: '#f3e7d3', green: '#e8f0e2', dark: '#141518' };
+
+function applySettings() {
+  const root = document.documentElement;
+  root.dataset.theme = S.theme;
+  root.style.setProperty('--fs', S.fs + 'px');
+  root.style.setProperty('--lh', (S.lh / 10).toFixed(2));
+  root.style.setProperty('--pgap', (S.pg / 10).toFixed(2) + 'em');
+  root.style.setProperty('--measure', `calc(${WIDTHS[S.width] || WIDTHS[1]} * var(--measure-scale))`);
+  // system = 完全交给系统字体（手机主题换过字体也能跟着变）；黑体/宋体才写死字族
+  root.style.setProperty('--font-body', S.font === 'serif' ? 'var(--serif)' : S.font === 'sans' ? 'var(--sans)' : 'inherit');
+  const themeBg = THEME_BG[S.theme] || THEME_BG.light;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = themeBg;
+
+  // 设置面板回填
+  $('#set-fs').value = S.fs;
+  $('#v-fs').textContent = S.fs + 'px';
+  $('#set-lh').value = S.lh;
+  $('#v-lh').textContent = (S.lh / 10).toFixed(2);
+  $('#set-pg').value = S.pg;
+  $('#v-pg').textContent = (S.pg / 10).toFixed(1) + 'em';
+  $('#set-w').value = S.width;
+  $('#v-w').textContent = ['紧凑', '舒适', '宽'][S.width];
+  $$('#set-font button').forEach((b) => b.classList.toggle('on', b.dataset.font === S.font));
+  $$('#set-theme .sw').forEach((b) => b.classList.toggle('on', b.dataset.theme === S.theme));
+  $('#set-comments').checked = S.commentsOpen;
+  $('#set-merge').checked = S.merge;
+  const au = $('#set-autoupdate');
+  if (au) au.checked = S.autoUpdate;
+  const af = $('#set-autoflow');
+  if (af) af.checked = S.autoFlow;
+  // 连续阅读时隐藏上下章按钮
+  const reader = $('#view-reader');
+  if (reader) reader.classList.toggle('auto-flow', S.autoFlow);
+  // 告诉原生端当前是不是夜间，好让 alert/confirm/prompt 的弹窗配色跟得上
+  try {
+    if (window.AnkeNative && window.AnkeNative.setUiTheme) {
+      window.AnkeNative.setUiTheme(S.theme === 'dark', themeBg);
+    }
+  } catch (e) { /* 浏览器里没有这个桥 */ }
+  ensureSentinel();
+}
+
+function saveSettings() {
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
+  applySettings();
+}
+
+/* ============================================================ API */
+
+async function api(path, opt = {}) {
+  const method = opt.method || 'GET';
+  // APK 里 WebView 的 shouldInterceptRequest 读不到请求体，所以把 body / method
+  // 也带在 URL 上；Node 服务端只看真正的请求体，多出来的 query 会被忽略。
+  const qs = [];
+  if (opt.body) qs.push('__body=' + encodeURIComponent(JSON.stringify(opt.body)));
+  if (method !== 'GET') qs.push('__method=' + method);
+  const url = qs.length ? path + (path.includes('?') ? '&' : '?') + qs.join('&') : path;
+
+  const res = await fetch(url, {
+    method,
+    headers: opt.body ? { 'Content-Type': 'application/json' } : undefined,
+    body: opt.body ? JSON.stringify(opt.body) : undefined,
+  });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    /* 非 JSON 响应 */
+  }
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+/* ============================================================ 通用 UI */
+
+let toastTimer = 0;
+function toast(msg, ms = 2200) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.hidden = false;
+  requestAnimationFrame(() => t.classList.add('show'));
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    t.classList.remove('show');
+    setTimeout(() => (t.hidden = true), 260);
+  }, ms);
+}
+
+const layers = [];
+
+function openLayer(el, maskSel) {
+  const mask = maskSel ? $(maskSel) : null;
+  el.hidden = false;
+  if (mask) mask.hidden = false;
+  requestAnimationFrame(() => {
+    el.classList.add('show');
+    if (mask) mask.classList.add('show');
+  });
+  layers.push({ el, mask });
+  history.pushState({ layer: layers.length }, '');
+}
+
+function closeLayer() {
+  const top = layers.pop();
+  if (!top) return;
+  top.el.classList.remove('show');
+  if (top.mask) top.mask.classList.remove('show');
+  setTimeout(() => {
+    if (!top.el.classList.contains('show')) {
+      top.el.hidden = true;
+      if (top.mask) top.mask.hidden = true;
+    }
+  }, 320);
+}
+
+/** 用户主动关闭弹层：走 history.back()，让返回栈保持一致。 */
+function requestClose() {
+  if (layers.length) history.back();
+}
+
+window.addEventListener('popstate', () => {
+  if (layers.length) {
+    closeLayer();
+    return;
+  }
+  if (!$('#view-reader').hidden) showShelf();
+});
+
+/* ============================================================ 阅读历史 */
+
+const HISTORY_KEY = 'anke.history.v1';
+const HISTORY_MAX = 40;
+
+function loadHistory() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHistory(arr) {
+  localStorage.setItem(HISTORY_KEY, JSON.stringify(arr.slice(0, HISTORY_MAX)));
+}
+
+/** 记一条阅读记录（同一本书只留最新一条）。 */
+function recordHistory(bookId, chapterIndex, chapterTitle) {
+  const book = state.book && state.book.id === bookId ? state.book : null;
+  const entry = {
+    id: bookId,
+    title: book ? book.title : bookId,
+    author: book ? book.author : '',
+    ch: chapterIndex,
+    chTitle: chapterTitle || `第 ${chapterIndex + 1} 章`,
+    at: Date.now(),
+  };
+  const list = loadHistory().filter((x) => x.id !== bookId);
+  list.unshift(entry);
+  saveHistory(list);
+}
+
+function clearHistory() {
+  localStorage.removeItem(HISTORY_KEY);
+  renderHistoryStrip();
+  renderHistorySheet();
+}
+
+function fmtAgo(ts) {
+  const d = Date.now() - ts;
+  if (d < 60000) return '刚刚';
+  if (d < 3600000) return Math.floor(d / 60000) + ' 分钟前';
+  if (d < 86400000) return Math.floor(d / 3600000) + ' 小时前';
+  if (d < 7 * 86400000) return Math.floor(d / 86400000) + ' 天前';
+  // 超过 7 天显示日期+时间（fmtTs 是「MM-DD HH:MM」，别再截，截了会少一位分钟）
+  return fmtTs(Math.floor(ts / 1000));
+}
+
+function renderHistoryStrip() {
+  const box = $('#hist-strip');
+  const wrap = $('#hist-wrap');
+  if (!box || !wrap) return;
+  const list = loadHistory().slice(0, 6);
+  if (!list.length) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  box.innerHTML = list
+    .map(
+      (h) => `<button class="hist-chip" data-id="${esc(h.id)}" data-ch="${h.ch}">
+        <span class="hc-t">${esc(h.title)}</span>
+        <span class="hc-s">${esc(h.chTitle)} · ${esc(fmtAgo(h.at))}</span>
+      </button>`,
+    )
+    .join('');
+  $$('.hist-chip', box).forEach((b) =>
+    b.addEventListener('click', () => openBook(b.dataset.id, Number(b.dataset.ch))),
+  );
+}
+
+function renderHistorySheet() {
+  const box = $('#hist-list');
+  if (!box) return;
+  const list = loadHistory();
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">还没有阅读记录</div>';
+    return;
+  }
+  box.innerHTML = list
+    .map(
+      (h) => `<button class="hist-row" data-id="${esc(h.id)}" data-ch="${h.ch}">
+        <span class="hr-main"><span class="hr-t">${esc(h.title)}</span>
+        <span class="hr-s">${esc(h.chTitle)} · ${esc(fmtAgo(h.at))}</span></span>
+        <span class="hr-go">继续 ›</span>
+      </button>`,
+    )
+    .join('');
+  $$('.hist-row', box).forEach((b) =>
+    b.addEventListener('click', () => {
+      requestClose();
+      openBook(b.dataset.id, Number(b.dataset.ch));
+    }),
+  );
+}
+
+/* ============================================================ 书架 */
+
+const state = {
+  shelf: [],
+  book: null,        // 书籍详情（含 chapters 索引）
+  chapter: 0,
+  mode: 'op',        // op | flow
+  flowStart: 0,
+  flowEnd: 0,
+  configured: false,
+  epoch: 0,        // 每次打开章节 +1，用来丢弃过期的异步结果
+  opening: false,  // 正在打开章节（期间不允许追加下一章）
+  manage: false,   // 书架批量管理模式
+  picked: new Set(),
+};
+
+async function boot() {
+  applyDebugParams();
+  applySettings();
+  bindEvents();
+  await refreshShelf();
+
+  // 深链：#/b/<bookId>/<章节序号>  或  #/b/<bookId>/flow
+  const m = location.hash.match(/^#\/b\/([^/]+)(?:\/(\w+))?/);
+  if (m) {
+    const id = decodeURIComponent(m[1]);
+    const chPart = m[2];
+    await openBook(id, chPart === 'flow' ? null : Number.isFinite(Number(chPart)) && chPart !== undefined ? Number(chPart) : null, {
+      replace: true,
+    });
+    if (chPart === 'flow') await openFlow(0);
+    return;
+  }
+  const last = localStorage.getItem('anke.last');
+  if (last && state.shelf.some((b) => b.id === last) && location.hash.startsWith('#read')) {
+    openBook(last, null, { replace: true });
+  }
+}
+
+function probe() {
+  const r = (el) => (el ? `${el.clientWidth}x${el.scrollWidth}` : 'n/a');
+  const out = {
+    innerWidth: window.innerWidth,
+    dpr: window.devicePixelRatio,
+    doc: `${document.documentElement.clientWidth}/${document.documentElement.scrollWidth}`,
+    viewer: r($('#view-reader')),
+    scroll: r($('#reader-main')),
+    chapter: r($('#chapter')),
+    chapterRect: $('#chapter')?.getBoundingClientRect().width,
+    op: r($('.op-floor')),
+    fs: getComputedStyle(document.documentElement).getPropertyValue('--fs'),
+    chapterFontSize: getComputedStyle($('#chapter')).fontSize,
+    sections: document.querySelectorAll('#chapter .ch-section').length,
+    autoFlow: S.autoFlow,
+    lastLoaded: state.lastLoaded,
+    scrollTop: $('#reader-main').scrollTop,
+    scrollHeight: $('#reader-main').scrollHeight,
+    clientHeight: $('#reader-main').clientHeight,
+  };
+  document.title = JSON.stringify(out);
+  const pre = document.createElement('pre');
+  pre.id = 'probe';
+  pre.textContent = JSON.stringify(out, null, 2);
+  pre.style.cssText = 'position:fixed;left:0;top:0;z-index:999;background:#fff;font-size:10px';
+  document.body.appendChild(pre);
+}
+
+/** 调试/截图用：?theme=dark&fs=20&comments=1&mode=flow */
+function applyDebugParams() {
+  const q = new URLSearchParams(location.search);
+  if (q.has('theme')) S.theme = q.get('theme');
+  if (q.has('fs')) S.fs = Number(q.get('fs')) || S.fs;
+  if (q.has('font')) S.font = q.get('font');
+  if (q.has('comments')) S.commentsOpen = q.get('comments') === '1';
+  if (q.has('autoflow')) S.autoFlow = q.get('autoflow') === '1';
+  if (q.has('width')) S.width = Number(q.get('width')) || 1;
+  if (q.has('lh')) S.lh = Number(q.get('lh')) || S.lh;
+  if (q.has('pg')) S.pg = Number(q.get('pg')) || 0;
+  window.__debug = {
+    scroll: Number(q.get('scroll') || 0),
+    open: q.get('open') || '',
+  };
+}
+
+/** 每轮自动补下最多几本，剩下的等下次进书架再补。 */
+const AUTO_MAX = 2;
+
+/** 把这本书排进自动更新队列。同一本书一次会话里只试一次，避免来回循环。 */
+function queueAutoUpdate(id) {
+  if (!state.autoQueue) state.autoQueue = [];
+  if (!state.autoTried) state.autoTried = new Set();
+  if (state.autoTried.has(id)) return;
+  if (state.autoQueue.includes(id)) return;
+  state.autoQueue.push(id);
+  runAutoUpdate();
+}
+
+async function runAutoUpdate() {
+  if (state.autoRunning) return;
+  state.autoRunning = true;
+  let n = 0;
+  try {
+    while (state.autoQueue && state.autoQueue.length && n < AUTO_MAX) {
+      const id = state.autoQueue.shift();
+      state.autoTried.add(id);
+      n++;
+      // 这次补下来的内容里有没有「楼主的新楼」：有才留标签，纯评论不亮
+      const prevRec = bookCheckState(id) || {};
+      const opNew = !!prevRec.hasOpNew;
+      try {
+        const { taskId } = await api(`/api/books/${encodeURIComponent(id)}/update`, { method: 'POST' });
+        // 标签上跟「新增页」的进度：有更新 2/3。任务的 current/total 是全文页码，
+        // 这里减掉书里已存的页数，才是这次真正要补几张。
+        const info = (state.shelf || []).find((x) => x.id === id);
+        const base = info && Number(info.pages) ? Number(info.pages) : 0;
+        const t = await pollTask(taskId, (tk) => {
+          if (!tk || !tk.total) return;
+          const totalNew = base ? tk.total - base + 1 : tk.total;
+          const doneNew = base ? (tk.current || base) - base + 1 : tk.current || 1;
+          if (totalNew > 1) {
+            const done = Math.min(totalNew, Math.max(1, doneNew));
+            markBookTag(id, true, `${done}/${totalNew}`);
+          }
+        });
+        const added = t && t.result ? Number(t.result.added || 0) : 0;
+        if (added > 0 && opNew) {
+          // 楼主确实发了新楼：标签留到用户打开这本书为止
+          try { localStorage.setItem(UPDATED_KEY(id), '1'); } catch (e) { /* 忽略 */ }
+        }
+      } catch (e) {
+        // 失败就留着「有更新」，下次进书架再试
+      }
+      markBookTag(id, opNew);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  } finally {
+    state.autoRunning = false;
+  }
+  if (n) await refreshShelf();
+}
+
+/**
+ * 一键更新所有书：按顺序一本本跑 /update（同时打 NGA 会被限流），
+ * 运行中再点一次 = 当前这本跑完就停。
+ */
+async function updateAllBooks(btn) {
+  if (state.updatingAll) {
+    state.stopUpdateAll = true;
+    if (btn) {
+      btn.classList.add('counting');
+      btn.textContent = '停';
+      btn.title = '当前这本跑完就停';
+    }
+    return;
+  }
+  const books = (state.shelf || []).filter((b) => !b.demo);
+  if (!books.length) return toast('书架上没有可更新的书');
+  if (!state.configured) return toast('还没配置 NGA Cookie，没法更新');
+  if (!confirm(`依次更新 ${books.length} 本书（只追加新楼层），可能耗时较久。继续？`)) return;
+
+  state.updatingAll = true;
+  state.stopUpdateAll = false;
+  const iconHtml = btn ? btn.innerHTML : '';
+  if (btn) btn.setAttribute('aria-busy', 'true');
+  let ok = 0;
+  let fail = 0;
+  const fresh = [];
+  let stopped = false;
+
+  for (let i = 0; i < books.length; i++) {
+    if (state.stopUpdateAll) { stopped = true; break; }
+    const b = books[i];
+    if (btn) {
+      btn.classList.add('counting');
+      btn.textContent = `${i + 1}/${books.length}`;
+      btn.title = `更新中 ${i + 1}/${books.length}`;
+    }
+    try {
+      const { taskId } = await api(`/api/books/${encodeURIComponent(b.id)}/update`, { method: 'POST' });
+      const t = await pollTask(taskId, (tk) => {
+        if (btn && tk && tk.total) {
+          btn.title = `更新中 ${i + 1}/${books.length} · ${Math.floor((tk.current / tk.total) * 100)}%`;
+        }
+      });
+      ok++;
+      const added = t && t.result ? Number(t.result.added || 0) : 0;
+      if (added > 0) {
+        const name = String(b.title || '').replace(/^[[【(（][^】\])）]*[】\])）]/g, '').slice(0, 10);
+        fresh.push(`${name} +${added}`);
+        try { localStorage.removeItem(CHECK_KEY(b.id)); } catch (e) { /* 忽略 */ }
+      }
+    } catch (e) {
+      fail++;
+    }
+  }
+
+  state.updatingAll = false;
+  const wasStopped = stopped || state.stopUpdateAll;
+  state.stopUpdateAll = false;
+  if (btn) {
+    btn.removeAttribute('aria-busy');
+    btn.classList.remove('counting');
+    btn.innerHTML = iconHtml;
+    btn.title = '更新全部';
+  }
+  await refreshShelf();
+  const parts = [`更新完成：${ok} 本成功`];
+  if (fail) parts.push(`${fail} 本失败`);
+  if (fresh.length) parts.push('新增 ' + fresh.join('、'));
+  if (wasStopped) parts.push('（已停止）');
+  toast(parts.join('，'), 4200);
+}
+
+async function refreshShelf() {
+  try {
+    const data = await api('/api/state');
+    state.shelf = data.books || [];
+    state.configured = data.configured;
+    renderShelf();
+  } catch (e) {
+    $('#shelf-list').innerHTML = `<div class="empty">服务未响应：${esc(e.message)}</div>`;
+  }
+}
+
+/**
+ * 封面上的那个字。
+ * 帖子标题开头的【安科/安价】【同人】[…] 只是分类标签，不是书名——
+ * 取字之前先把这些开头标签剥掉，否则每本书的封面都是同一个「安」。
+ */
+function bookInitial(title) {
+  let t = String(title || '').trim();
+  let prev;
+  do {
+    prev = t;
+    t = t.replace(/^\s*[【\[（(][^】\]）)]*[】\]）)]\s*/, '');
+  } while (t && t !== prev);
+  if (!t) t = String(title || '').replace(/[《》【】\[\]]/g, '').trim();
+  return (t || '书').slice(0, 1);
+}
+
+function bookProgress(book) {
+  try {
+    return JSON.parse(localStorage.getItem('anke.progress.' + book.id) || 'null');
+  } catch {
+    return null;
+  }
+}
+
+/** 一次检查结果的缓存，同一本书 30 分钟内不再问 NGA。 */
+const CHECK_TTL = 30 * 60 * 1000;
+const CHECK_KEY = (id) => 'anke.check.' + id;
+
+function bookCheckState(id) {
+  try {
+    return JSON.parse(localStorage.getItem(CHECK_KEY(id)) || 'null');
+  } catch (e) {
+    return null;
+  }
+}
+
+/** 把标签标到对应卡片上（在「已读 x%」后面）。text 为空时用「有更新」。 */
+/** 把「有更新」标到卡片上；progress 有值时在标签后面跟一个进度（如 2/3）。 */
+function markBookTag(id, hasNew, progress) {
+  const card = document.querySelector('.book-card[data-id="' + CSS.escape(String(id)) + '"]');
+  if (!card) return;
+  const tag = card.querySelector('.tag.new');
+  if (!tag) return;
+  tag.hidden = !hasNew;
+  if (!hasNew) return;
+  tag.innerHTML = progress
+    ? '有更新 <i class="tg-num">' + esc(String(progress)) + '</i>'
+    : '有更新';
+}
+
+/** 自动更新过、但还没打开过这本书 → 标签留着，直到打开。 */
+const UPDATED_KEY = (id) => 'anke.updated.' + id;
+function updatedFlag(id) {
+  try { return localStorage.getItem(UPDATED_KEY(id)) === '1'; } catch (e) { return false; }
+}
+
+/** 书架渲染完跑一次：先按缓存点亮，过期的再问服务端。 */
+async function refreshUpdates() {
+  const books = (state.shelf || []).filter((b) => !b.demo);
+  for (const b of books) {
+    const kept = updatedFlag(b.id);
+    const st = bookCheckState(b.id);
+    // 只有「楼主发了新楼」才亮标签；读者的新回复不亮
+    if (st && st.hasOpNew) markBookTag(b.id, true);
+    else if (kept) markBookTag(b.id, true);
+    if (st && Date.now() - st.at < CHECK_TTL) continue;
+    try {
+      const r = await api(`/api/books/${encodeURIComponent(b.id)}/check`, { method: 'POST' });
+      if (!r || r.ok === false) continue;
+      const rec = {
+        at: Date.now(),
+        hasNew: !!r.hasNew,          // 有任何新楼（含评论）→ 触发补下
+        hasOpNew: !!r.hasOpNew,      // 楼主发了新楼 → 亮标签
+        newPages: r.newPages || 0,
+      };
+      localStorage.setItem(CHECK_KEY(b.id), JSON.stringify(rec));
+      if (rec.hasOpNew) markBookTag(b.id, true);
+      else if (!kept) markBookTag(b.id, false);
+      if (rec.hasNew && S.autoUpdate) queueAutoUpdate(b.id);
+    } catch (e) {
+      // 检查是锦上添花，失败就安静跳过
+    }
+  }
+}
+
+function renderShelf() {
+  const list = $('#shelf-books') || $('#shelf-list');
+  // 书被删掉之后，「最近阅读」里可能还留着它的记录，顺手清掉（避免点进去提示书不存在）
+  const alive = new Set(state.shelf.map((b) => b.id));
+  const hist = loadHistory();
+  const kept = hist.filter((x) => alive.has(x.id));
+  if (kept.length !== hist.length) saveHistory(kept);
+  renderHistoryStrip();
+  if (!state.shelf.length) {
+    list.innerHTML = `<div class="empty">书架还是空的。<br>点右上角 ＋ 粘贴一个 NGA 帖子链接开始。</div>`;
+    return;
+  }
+  list.innerHTML = state.shelf
+    .map((b) => {
+      const p = bookProgress(b);
+      const pct = p && b.chapterCount ? Math.min(99, Math.round(((p.ch || 0) / b.chapterCount) * 100)) : 0;
+      const initial = bookInitial(b.title);
+      return `<article class="book-card" data-id="${esc(b.id)}">
+        <span class="pick" aria-hidden="true">✓</span>
+        <div class="cover ${b.demo ? 'demo' : ''}">${esc(initial)}</div>
+        <div class="book-meta">
+          <div class="book-title">${esc(b.title)}</div>
+          <div class="book-author">${esc(b.author || '未知作者')}${b.forum ? ' · ' + esc(b.forum) : ''}</div>
+          ${b.lastOpTs ? `<div class="book-upd" title="楼主最后一次发帖">楼主更新 ${fmtAgo(Number(b.lastOpTs) * 1000)}</div>` : ''}
+          <div class="book-stats">
+            <span>${b.chapterCount} 章</span>
+            <span>${b.floorCount} 楼</span>
+            <span>${b.commentCount} 评论</span>
+            ${b.demo ? '<span class="tag">演示</span>' : ''}
+            ${pct ? `<span class="tag">已读 ${pct}%</span>` : ''}
+            <span class="tag new" hidden>有更新</span>
+          </div>
+        </div>
+      </article>`;
+    })
+    .join('');
+  refreshUpdates();
+
+  $$('.book-card', list).forEach((card) => {
+    const id = card.dataset.id;
+    card.classList.toggle('picked', state.picked.has(id));
+    // 长按 0.45 秒进入批量管理（移动超过 10px 视为滚动，不算长按）
+    let timer = null;
+    let sx = 0;
+    let sy = 0;
+    let held = false;
+    const stopHold = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    card.addEventListener('pointerdown', (ev) => {
+      sx = ev.clientX;
+      sy = ev.clientY;
+      held = false;
+      stopHold();
+      timer = setTimeout(() => {
+        timer = null;
+        held = true;
+        if (!state.manage) enterManage(id);
+      }, 450);
+    });
+    card.addEventListener('pointermove', (ev) => {
+      if (!timer) return;
+      if (Math.abs(ev.clientX - sx) > 10 || Math.abs(ev.clientY - sy) > 10) stopHold();
+    });
+    card.addEventListener('pointerup', stopHold);
+    card.addEventListener('pointercancel', stopHold);
+    card.addEventListener('pointerleave', stopHold);
+    card.addEventListener('click', (ev) => {
+      if (held) {
+        // 刚才是长按，别再当成一次点击
+        held = false;
+        ev.preventDefault();
+        return;
+      }
+      if (state.manage) {
+        ev.preventDefault();
+        togglePicked(id);
+        return;
+      }
+      openBook(id);
+    });
+  });
+  renderManageBar();
+}
+
+/* ============================================================ 书架批量管理 */
+
+function enterManage(id) {
+  state.manage = true;
+  state.picked = new Set(id ? [id] : []);
+  $('#view-shelf').classList.add('manage');
+  renderManageBar();
+  if (navigator.vibrate) navigator.vibrate(10);
+}
+
+function exitManage() {
+  state.manage = false;
+  state.picked = new Set();
+  $('#view-shelf').classList.remove('manage');
+  $$('.book-card.picked').forEach((c) => c.classList.remove('picked'));
+  renderManageBar();
+}
+
+function togglePicked(id) {
+  if (state.picked.has(id)) state.picked.delete(id);
+  else state.picked.add(id);
+  $$('.book-card').forEach((c) => c.classList.toggle('picked', state.picked.has(c.dataset.id)));
+  renderManageBar();
+}
+
+function renderManageBar() {
+  const bar = $('#manage-bar');
+  if (!bar) return;
+  bar.hidden = !state.manage;
+  if (!state.manage) return;
+  const n = state.picked.size;
+  $('#mb-count').textContent = n ? `已选 ${n} 本` : '选择要处理的书籍';
+  $('#mb-delete').disabled = !n;
+  $('#mb-all').textContent = n === state.shelf.length ? '全不选' : '全选';
+}
+
+async function deletePicked() {
+  const ids = [...state.picked];
+  if (!ids.length) return;
+  if (!confirm(`从书架删除 ${ids.length} 本书？（不影响 NGA 原帖）`)) return;
+  const bar = $('#mb-delete');
+  bar.disabled = true;
+  let ok = 0;
+  for (const id of ids) {
+    try {
+      await api('/api/books/' + encodeURIComponent(id), { method: 'DELETE' });
+      forgetLocalBook(id);
+      ok++;
+    } catch (e) {
+      /* 单本失败不影响其它 */
+    }
+  }
+  await refreshShelf();
+  exitManage();
+  toast(`已删除 ${ok} 本`);
+}
+
+/**
+ * 停掉所有音频。
+ * <audio> 从 DOM 里移除并不会暂停播放，所以换章、换书、回书架都得显式停。
+ */
+function stopAllAudio() {
+  document.querySelectorAll('audio').forEach((a) => {
+    if (!a.paused) a.pause();
+  });
+}
+
+function showShelf() {
+  stopAllAudio();
+  $('#view-reader').hidden = true;
+  $('#view-shelf').hidden = false;
+  $('#view-reader').classList.remove('chrome-hidden');
+  if (location.hash) history.replaceState(null, '', location.pathname);
+  refreshShelf();
+}
+
+/* ============================================================ 阅读器 */
+
+async function openBook(id, chapterIdx = null, opt = {}) {
+  stopAllAudio();
+  // 打开就算看过了：清掉这本书的更新标记
+  try {
+    localStorage.removeItem(CHECK_KEY(id));
+    localStorage.removeItem(UPDATED_KEY(id));
+    markBookTag(id, false);
+  } catch (e) { /* 忽略 */ }
+  let detail;
+  try {
+    detail = await api('/api/books/' + encodeURIComponent(id));
+  } catch (e) {
+    toast('打开失败：' + e.message);
+    return;
+  }
+  state.book = detail;
+  state.mode = 'op';
+  localStorage.setItem('anke.last', id);
+  $('#view-shelf').hidden = true;
+  $('#view-reader').hidden = false;
+  $('#view-reader').classList.remove('chrome-hidden');
+  $('#reader-book').textContent = detail.title;
+  if (!opt.replace) history.pushState({ viewer: id }, '');
+  else history.replaceState({ viewer: id }, '', '#read');
+
+  const saved = bookProgress(detail);
+  if (chapterIdx == null) {
+    if (saved && saved.mode === 'flow' && saved.floor != null) {
+      state.mode = 'flow';
+      await openFlow(saved.floor);
+      return;
+    }
+    const sc = saved ? Number(saved.ch) : 0;
+    chapterIdx = Number.isFinite(sc) ? Math.max(0, Math.min(Math.trunc(sc), detail.chapters.length - 1)) : 0;
+  }
+  const restore = {
+    ratio: saved && saved.ratio ? saved.ratio : 0,
+    offset: saved && saved.offset ? saved.offset : 0,
+  };
+  await openChapter(chapterIdx, restore);
+}
+
+async function openChapter(i, opts = {}) {
+  stopAllAudio();
+  const { ratio = 0, offset = 0 } = opts;
+  // 每开一章就换一代：飞行中的「接下一章」回来发现对不上就直接丢弃，
+  // 否则慢请求会把别的章插到当前章后面（表现为突然看到第 2 章的内容）
+  const epoch = ++state.epoch;
+  appendToken = null;
+  // 打开新章期间禁止追加：否则「章尾哨兵」会拿旧状态算出 next=1（表现为插进第 2 章）
+  state.opening = true;
+  if (sentinelObserver) sentinelObserver.disconnect();
+  console.log('[oc] start i=' + i + ' epoch=' + epoch + ' lastLoaded=' + state.lastLoaded);
+  let payload;
+  try {
+    payload = await api(`/api/books/${encodeURIComponent(state.book.id)}/ch/${i}`);
+  } catch (e) {
+    state.opening = false;
+    toast('章节加载失败：' + e.message);
+    return;
+  }
+  if (epoch !== state.epoch) {
+    console.log('[oc] discard i=' + i + ' epoch=' + epoch + ' now=' + state.epoch);
+    return;
+  }
+  i = Number(i) || 0;
+  state.chapter = i;
+  state.lastLoaded = i;
+  state.mode = 'op';
+  console.log('[oc] commit i=' + i + ' epoch=' + epoch);
+  history.replaceState({ viewer: state.book.id, ch: i }, '', `#/b/${encodeURIComponent(state.book.id)}/${i}`);
+  $('#reader-chapter').textContent = payload.title;
+  $('#chapter').innerHTML = renderChapter(payload);
+  upgradePlayers($('#chapter'));
+  annotateQuotes($('#chapter'), payload.comments);
+  auditComments('open');
+  renderChapterNav(payload);
+
+  // 事件用 #reader-main 上的委托处理（见 bindEvents），追加的章节不用重新绑定
+  const main = $('#reader-main');
+  main.scrollTop = 0;
+  requestAnimationFrame(() => {
+    if (S.autoFlow && offset > 0) main.scrollTop = offset;
+    else if (ratio > 0) main.scrollTop = ratio * Math.max(0, main.scrollHeight - main.clientHeight);
+    if (window.__debug && window.__debug.scroll) main.scrollTop = window.__debug.scroll;
+
+  });
+  hideJumpBack();
+  updatePercent();
+  markToc();
+  recordHistory(state.book.id, i, payload.title);
+  state.lastRecorded = i;
+  state.opening = false;
+  ensureSentinel();
+}
+
+function renderChapterNav(p) {
+  $('#chapter-nav').innerHTML = `
+    <button ${p.prev == null ? 'disabled' : ''} data-go="${p.prev ?? ''}">‹ 上一章</button>
+    <button ${p.next == null ? 'disabled' : ''} data-go="${p.next ?? ''}">下一章 ›</button>`;
+  $$('#chapter-nav button').forEach((b) => {
+    b.onclick = () => {
+      if (b.disabled) return;
+      const n = Number(b.dataset.go);
+      if (Number.isInteger(n)) openChapter(n);
+    };
+  });
+}
+
+/**
+ * 连续阅读时，页面里只留当前章前后各 2 章，其余卸掉。
+ * 上千章连读若不回收，DOM 会一直涨，越读越卡。
+ */
+function pruneChapters() {
+  const box = $('#chapter');
+  const main = $('#reader-main');
+  if (!box || !main) return;
+  const secs = $$('#chapter .ch-section');
+  if (secs.length <= 5) return;
+  const cur = state.chapter;
+  const from = cur - 2;
+  const to = cur + 2;
+  const viewTop = main.getBoundingClientRect().top;
+  // 以「第一个还在屏幕里的章节」为锚点，删完按位移补 scrollTop，页面不跳
+  const anchor = secs.find((s) => s.getBoundingClientRect().bottom > viewTop + 40) || secs[0];
+  const before = anchor.getBoundingClientRect().top;
+  let removed = 0;
+  for (const s of secs) {
+    const i = Number(s.dataset.ch);
+    if (i < from || i > to) { s.remove(); removed++; }
+  }
+  if (!removed) return;
+  const delta = anchor.getBoundingClientRect().top - before;
+  if (Math.abs(delta) > 1) main.scrollTop += delta;
+
+  ensureSentinel();
+}
+
+/** 连续阅读：滑到底自动把下一章接上来。 */
+/** 正在进行的追加请求属于哪一代（0 = 空闲）。 */
+let appendToken = null;
+
+/** 文档里已经存在的最后一章的序号（DOM 是唯一可信来源）。 */
+function lastDomChapter() {
+  const secs = $$('#chapter .ch-section');
+  if (!secs.length) return null;
+  const n = Number(secs[secs.length - 1].dataset.ch);
+  return Number.isFinite(n) ? n : null;
+}
+
+async function appendNextChapter() {
+  if (!S.autoFlow || state.mode !== 'op' || !state.book || appendToken !== null) return;
+  if (state.opening) return; // 章节正在加载，DOM 还没就绪
+  const epoch = state.epoch;
+  // 以 DOM 末尾为准：状态变量出过毛病（会算成第 2 章），DOM 不会说谎
+  const tail = lastDomChapter();
+  if (tail == null) return; // 文档里还没有章节，不能凭旧状态算 next
+  const base = tail;
+  const next = base + 1;
+  if (!Number.isFinite(next) || next >= state.book.chapters.length) return;
+  appendToken = epoch;
+  console.log(`[ap] start next=${next} tail=${tail} lastLoaded=${state.lastLoaded} epoch=${epoch}`);
+  try {
+    const p = await api(`/api/books/${encodeURIComponent(state.book.id)}/ch/${next}`);
+    // 请求飞在路上时切了章（跳目录 / 点引用 / 上一章下一章），这一份结果已经作废
+    if (epoch !== state.epoch || !S.autoFlow || state.mode !== 'op') {
+      console.log(`[ap] discard(epoch) next=${next} epoch=${epoch} now=${state.epoch}`);
+      return;
+    }
+    // 文档末尾必须还是我们预期的上一章，否则说明已经被换掉了
+    if (lastDomChapter() !== base) {
+      console.log(`[ap] discard(dom) next=${next} tail=${lastDomChapter()} base=${base}`);
+      return;
+    }
+    if (Number(p.i) !== next) {
+      console.log(`[ap] discard(mismatch) want=${next} got=${p.i}`);
+      return;
+    }
+    const wrap = document.createElement('div');
+    wrap.innerHTML = renderChapter(p);
+    const sec = wrap.firstElementChild;
+    if (sec) {
+      $('#chapter').appendChild(sec);
+      upgradePlayers(sec);
+      annotateQuotes(sec, p.comments);
+      auditComments('append');
+
+    }
+    state.lastLoaded = Math.max(state.lastLoaded ?? 0, next);
+    console.log(`[ap] commit i=${p.i} tail=${lastDomChapter()}`);
+    if (p.next == null) $('#chapter-nav').innerHTML = '';
+    ensureSentinel();
+    pruneChapters();
+  } catch (e) {
+    toast('下一章加载失败：' + e.message);
+  } finally {
+    if (appendToken === epoch) appendToken = null;
+  }
+}
+
+/**
+ * 章尾哨兵：滚到底部附近就加载下一章。
+ * 比"滚动阈值"可靠——已经贴底时继续滑动不会触发 scroll 事件。
+ */
+let sentinelObserver = null;
+
+function ensureSentinel() {
+  if (!S.autoFlow) {
+    if (sentinelObserver) sentinelObserver.disconnect();
+    return;
+  }
+  const chapter = $('#chapter');
+  if (!chapter) return;
+  let s = $('#ch-sentinel');
+  if (!s) {
+    s = document.createElement('div');
+    s.id = 'ch-sentinel';
+    s.style.cssText = 'height:1px;width:100%';
+    chapter.appendChild(s);
+  } else if (chapter.lastElementChild !== s) {
+    chapter.appendChild(s);
+  }
+  if (!sentinelObserver) {
+    sentinelObserver = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) if (e.isIntersecting) appendNextChapter();
+      },
+      { root: $('#reader-main'), rootMargin: '0px 0px 900px 0px' },
+    );
+  }
+  sentinelObserver.disconnect();
+  sentinelObserver.observe(s);
+}
+
+/**
+ * 老书里存的 HTML 是下载时生成的，可能还是原生 <audio controls>（系统配色的白药丸）。
+ * 渲染后统一升级成主题播放条，不用重下整本书。
+ */
+function upgradePlayers(root) {
+  if (!root || !root.querySelectorAll) return;
+  root.querySelectorAll('audio[controls]').forEach((a) => {
+    if (a.closest('.nga-player')) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'nga-player';
+    wrap.innerHTML =
+      '<button class="np-btn" type="button" aria-label="播放">▶</button>' +
+      '<span class="np-cur">0:00</span>' +
+      '<span class="np-track"><i class="np-fill"></i></span>' +
+      '<span class="np-dur">--:--</span>';
+    a.removeAttribute('controls');
+    a.classList.add('nga-audio');
+    if (a.parentNode) a.parentNode.insertBefore(wrap, a);
+    wrap.appendChild(a);
+  });
+}
+
+/** 临时体检：统计 .comment 落在 .comments-inner 里面/外面的数量，用来定位结构错位。 */
+function auditComments(tag) {
+  const chapter = $('#chapter');
+  if (!chapter) return;
+  const all = chapter.querySelectorAll('.comment');
+  const inner = chapter.querySelectorAll('.comments-inner .comment');
+  const inSection = chapter.querySelectorAll('.comments .comment');
+  const stray = [...all].filter((el) => !el.closest('.comments-inner')).map((el) => el.id || '?');
+  // 只在结构不对时吭声，正常时保持安静
+  if (all.length !== inner.length || all.length !== inSection.length) {
+    console.log(`[audit:${tag}] total=${all.length} inner=${inner.length} inSection=${inSection.length}` +
+      (stray.length ? ' stray=' + stray.slice(0, 10).join(',') : ''));
+  }
+}
+
+function renderChapter(p) {
+  const meta = p.subtitle.split(' · ');
+  const comments = p.comments || [];
+
+  return `
+  <section class="ch-section" data-ch="${p.i}">
+  <header class="ch-head">
+    <div class="ch-kicker">第 ${p.i + 1} 章 / 共 ${p.total} 章</div>
+    <h1 class="ch-title">${esc(p.title)}</h1>
+    <div class="ch-meta">
+      <span class="ch-badge">楼主 · ${esc(state.book.author || '作者')}</span>
+      ${meta.map((m) => `<span>${esc(m)}</span>`).join('<span>·</span>')}
+    </div>
+  </header>
+  <div class="op-body">${p.body || '<div class="comments-empty">（本章没有正文）</div>'}</div>
+  <div class="ch-end">· · ·</div>
+  ${renderComments(comments, p.commentCount)}
+  </section>
+  `;
+}
+
+/**
+ * 把一段 HTML 丢进 <template> 解析再取回来，浏览器会就地补齐/丢弃不配对的标签。
+ * 老书里存的 HTML 是下载时生成的（那时候还没有 tag 配平），只能在这里兜底，
+ * 否则一个没闭合的 <div> 会把后面的评论顶到 .comments-inner 外面，折叠就收不干净。
+ */
+function balanceFragment(html) {
+  if (!html || html.indexOf('<') < 0) return html || '';
+  const t = document.createElement('template');
+  t.innerHTML = html;
+  return t.innerHTML;
+}
+
+/**
+ * 作者在正文里引用读者评论时，NGA 只给「回复了谁」，没有原文。
+ * 本章评论的 pid 和渲染好的 HTML 就在同一份数据里，所以直接在引用条下面补一段摘录，
+ * 点摘录还能滚到那条评论（评论卡片上会标「正文引用」）。
+ */
+function annotateQuotes(root, comments) {
+  if (!root) return;
+  const list = comments || [];
+  const byPid = new Map();
+  for (const c of list) {
+    if (c && c.pid != null) byPid.set(String(c.pid), c);
+  }
+  if (!state.quoteCache) state.quoteCache = {};
+  const bookId = state.book && state.book.id;
+  const tmp = document.createElement('div');
+  const textOf = (html) => {
+    tmp.innerHTML = balanceFragment(html || '');
+    const full = (tmp.textContent || '').replace(/\s+/g, ' ').trim();
+    // 先摘掉这一楼自己引用的别人：否则摘出来的是「被引内容的引用内容」
+    tmp.querySelectorAll('blockquote, .quote-author').forEach((n) => n.remove());
+    const imgs = tmp.querySelectorAll('img').length;
+    const audios = tmp.querySelectorAll('audio, .nga-player').length;
+    const own = (tmp.textContent || '').replace(/\s+/g, ' ').trim();
+    const text = own || full;
+    if (text) return text;
+    // 纯图片/纯音乐的楼没有文字，textContent 是空的——给个占位，不然摘录整块都不出现
+    const bits = [];
+    if (imgs) bits.push(imgs > 1 ? `[图片 ×${imgs}]` : '[图片]');
+    if (audios) bits.push('[音频]');
+    return bits.join(' ');
+  };
+
+  const insertExcerpt = (qa, pid, raw) => {
+    let text = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!text) return;
+    if (qa.nextElementSibling && qa.nextElementSibling.classList.contains('quote-excerpt')) return;
+    if (text.length > 120) text = text.slice(0, 120) + '…';
+    const ex = document.createElement('div');
+    ex.className = 'quote-excerpt';
+    ex.setAttribute('data-jump', pid);
+    ex.textContent = '“' + text + '”';
+    qa.insertAdjacentElement('afterend', ex);
+  };
+
+
+  root.querySelectorAll('.op-floor .quote-author').forEach((qa) => {
+    const holder = qa.closest('blockquote') || qa.parentElement || qa;
+    let anchor = holder.querySelector('a.reply-to[data-pid]') || qa.querySelector('a.reply-to[data-pid]');
+    if (!anchor) {
+      const prev = qa.previousElementSibling;
+      if (prev && prev.matches && prev.matches('a.reply-to[data-pid]')) anchor = prev;
+    }
+    if (!anchor) return;
+    const pid = anchor.getAttribute('data-pid');
+    if (!pid) return;
+    const c = byPid.get(String(pid));
+    if (c) {
+      const text = textOf(c.html);
+      if (text) insertExcerpt(qa, pid, text);
+      return;
+    }
+    // 被引的不是本章评论（作者引的是别的章）：书里存着全部楼层，问本地接口拿摘录，不联网也不用重下
+    const cached = state.quoteCache[pid];
+    if (cached) { insertExcerpt(qa, pid, cached); return; }
+    if (cached === null || !bookId) return;
+    const url = '/api/books/' + encodeURIComponent(bookId) + '/find?pid=' + encodeURIComponent(pid);
+    api(url)
+      .then((r) => {
+        const t = r && r.ok && r.excerpt ? String(r.excerpt).trim() : '';
+        state.quoteCache[pid] = t || null;
+        if (t) insertExcerpt(qa, pid, t);
+      })
+      .catch(() => { state.quoteCache[pid] = null; });
+  });
+}
+function renderComments(comments, count) {
+  const open = S.commentsOpen;
+  if (!comments.length) {
+    return `<section class="comments" data-open="false">
+      <div class="comments-head"><span class="lhs">本章暂无评论</span></div>
+    </section>`;
+  }
+  const items = comments
+    .map((c) => {
+      const subs = c.subs && c.subs.length
+        ? `<div class="c-subs">${c.subs
+            .map(
+              (s) => `<div class="c-sub">
+                <div class="c-head"><span class="c-name">${esc(s.name)}</span><span class="c-meta">${fmtTs(s.ts)}</span></div>
+                <div class="c-body">${balanceFragment(s.html)}</div>
+              </div>`,
+            )
+            .join('')}</div>`
+        : '';
+      const louLabel = c.toFloor ? '点评' : `${c.lou} 楼`;
+      // NGA 有些楼只给 uid 不给昵称（username 直接是 "UID:xxx"），退化成「UID 12345」
+      const rawName = c.name && String(c.name).trim() ? String(c.name).trim() : '';
+      const uidOnly = !rawName || /^UID[:：]/i.test(rawName);
+      const nm = uidOnly ? 'UID ' + (c.uid || '?') : rawName;
+      const avatarTxt = uidOnly ? String(c.uid || 0).slice(-2) : nm.slice(0, 1);
+      const avatar = avatarImg(c.avatar);
+      return `<div class="comment" id="pid${c.pid}">
+        <div class="c-avatar" style="background:${avatarColor(c.uid)}"><span class="c-av-txt">${esc(avatarTxt)}</span>${avatar}</div>
+        <div class="c-main">
+          <div class="c-head">
+            <span class="c-name">${esc(nm)}</span>
+            <span class="c-meta">${louLabel} · ${fmtTs(c.ts)}${c.likes ? ' · 赞 ' + c.likes : ''}</span>
+          </div>
+          <div class="c-body">${balanceFragment(c.html)}</div>
+          ${subs}
+        </div>
+      </div>`;
+    })
+    .join('');
+
+  return `<section class="comments" data-open="${open}">
+    <button class="comments-head">
+      <span class="lhs"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg> 本章评论 <b style="font-weight:600">${count || comments.length}</b></span>
+      <span class="chev">▾</span>
+    </button>
+    <div class="comments-inner">${items}</div>
+  </section>`;
+}
+
+function avatarColor(uid) {
+  const h = Number(uid || 0) % 360;
+  return `hsl(${h} 34% 58%)`;
+}
+
+// 只有书里真的存到头像地址才盖图；图下载失败就把 img 摘掉，露出底下的色块首字。
+function avatarImg(url) {
+  if (!url) return '';
+  let u = String(url).trim();
+  if (u.startsWith('//')) u = 'https:' + u;
+  if (!/^https?:/i.test(u)) return '';
+  return `<img class="c-av-img" src="/img?ctx=av&u=${encodeURIComponent(u)}" alt="" loading="lazy" onload="this.parentNode.classList.add('has-img')" onerror="this.parentNode.classList.remove('has-img');this.remove()">`;
+}
+
+function fmtTs(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  const now = new Date();
+  const sameYear = d.getFullYear() === now.getFullYear();
+  const date = sameYear ? `${p(d.getMonth() + 1)}-${p(d.getDate())}` : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return `${date} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/* ============================================================ 原帖顺序 */
+
+async function openFlow(startFloor = 0) {
+  state.mode = 'flow';
+  state.flowStart = startFloor;
+  const book = state.book;
+  history.replaceState({ viewer: book.id, flow: true }, '', `#/b/${encodeURIComponent(book.id)}/flow`);
+  $('#reader-chapter').textContent = '原帖顺序';
+  $('#chapter').innerHTML = `<header class="ch-head">
+      <div class="ch-kicker">原帖顺序 · 全部楼层</div>
+      <h1 class="ch-title">${esc(book.title)}</h1>
+      <div class="ch-meta"><span>楼主发言高亮显示，其他人的回复作为评论样式</span></div>
+    </header>
+    <div id="flow-list"></div>
+    <div class="comments-empty" id="flow-more">加载中…</div>`;
+  $('#chapter-nav').innerHTML = '';
+  $('#btn-prev').style.visibility = 'hidden';
+  $('#btn-next').style.visibility = 'hidden';
+  $('#reader-main').scrollTop = 0;
+  await loadFlow(startFloor, true);
+}
+
+async function loadFlow(from, reset = false) {
+  const data = await api(`/api/books/${encodeURIComponent(state.book.id)}/flow?start=${from}&count=25`);
+  const box = $('#flow-list');
+  if (!box) return;
+  const html = data.items
+    .map(
+      (f) => `<article class="flow-item ${f.isOp ? 'is-op' : ''}" data-idx="${f.idx}" id="pid${f.pid}">
+      <div class="flow-head">
+        ${f.isOp ? '<span class="op-chip">楼主</span>' : ''}
+        <span class="c-name">${esc(f.name || '匿名')}</span>
+        <span class="c-meta">${f.lou} 楼 · ${fmtTs(f.ts)}${f.likes ? ' · 赞 ' + f.likes : ''}</span>
+      </div>
+      <div class="body">${f.html}</div>
+      ${f.subs && f.subs.length ? `<div class="c-subs">${f.subs.map((s) => `<div class="c-sub"><div class="c-head"><span class="c-name">${esc(s.name)}</span><span class="c-meta">${fmtTs(s.ts)}</span></div><div class="c-body">${s.html}</div></div>`).join('')}</div>` : ''}
+    </article>`,
+    )
+    .join('');
+  if (reset) box.innerHTML = html;
+  else {
+    box.insertAdjacentHTML('beforeend', html);
+    upgradePlayers(box);
+  }
+  state.flowEnd = data.start + data.items.length;
+  state.flowTotal = data.total;
+  state.flowHasMore = data.hasMore;
+  $('#flow-more').textContent = data.hasMore ? '上滑加载更多…' : '已经到底了';
+  $$('.nga-img', box).forEach((img) => img.addEventListener('click', (e) => { e.stopPropagation(); openLightbox(img.src); }));
+}
+
+/* ============================================================ 目录 */
+
+function openToc() {
+  const b = state.book;
+  if (!b) return;
+  // 连续阅读时 state.chapter 是滚动同步的，这里再算一次，防止刚好停在两章之间
+  const cur = S.autoFlow && state.mode === 'op' ? visibleChapter() : state.chapter;
+  $('#toc-title').textContent = b.title;
+  $('#toc-meta').textContent = `${b.author} · ${b.stats.chapters} 章 · ${b.stats.comments} 评论 · ${fmtTs(Date.parse(b.updatedAt) / 1000)}`;
+  $$('#mode-switch button').forEach((x) => x.classList.toggle('on', x.dataset.mode === state.mode));
+  const list = $('#toc-list');
+  if (state.mode === 'flow') {
+    list.innerHTML = `<div class="empty">正在按原帖顺序阅读。<br>切回「章节 + 评论」可查看目录。</div>`;
+  } else {
+    // 上千章的目录一次性画完会白屏：先画到当前章附近，滚到底再补（点击用事件委托）
+    state.tocAll = b.chapters;
+    state.tocCur = cur;
+    state.tocRendered = 0;
+    list.innerHTML = '';
+    do { renderTocChunk(); } while (state.tocRendered < Math.min(b.chapters.length, cur + TOC_CHUNK));
+    list.onscroll = () => {
+      if (list.scrollTop + list.clientHeight > list.scrollHeight - 600) renderTocChunk();
+    };
+  }
+  openLayer($('#toc-drawer'), '#toc-mask');
+
+  // 目录可能有一千多章，打开时自动滚到"正在读的那一章"，否则永远停在第一页看不到自己读到哪
+  if (state.mode !== 'flow') {
+    requestAnimationFrame(() => {
+      const el = $('#toc-list .toc-item.current');
+      if (!el) return;
+      const box = $('#toc-list');
+      const top = el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2;
+      box.scrollTop = Math.max(0, top);
+    });
+  }
+}
+
+/** 目录一段多少条：太少要滚很多次，太多又会顿。 */
+const TOC_CHUNK = 120;
+
+function renderTocChunk() {
+  const list = $('#toc-list');
+  const all = state.tocAll || [];
+  const from = state.tocRendered || 0;
+  if (!list || from >= all.length) return;
+  const to = Math.min(all.length, from + TOC_CHUNK);
+  let html = '';
+  for (let i = from; i < to; i++) {
+    const c = all[i];
+    html += `<button class="toc-item ${c.i === state.tocCur ? 'current' : ''}" data-i="${c.i}">
+      <span class="no">${c.i + 1}</span>
+      <span class="tx"><span class="ti">${esc(c.title)}</span><span class="tp">${esc(c.preview || '')}</span></span>
+      <span class="cc">${c.commentCount ? c.commentCount + ' 评' : ''}</span>
+    </button>`;
+  }
+  list.insertAdjacentHTML('beforeend', html);
+  state.tocRendered = to;
+}
+
+function markToc() {
+  const list = $('#toc-list');
+  if (!list) return;
+  if (state.tocCur !== state.chapter) state.tocCur = state.chapter;
+  // 只动「上一个高亮」和「当前这个」，不再每次扫全部目录项
+  const prev = list.querySelector('.toc-item.current');
+  const next = list.querySelector('.toc-item[data-i="' + state.chapter + '"]');
+  if (prev === next) return;
+  if (prev) prev.classList.remove('current');
+  if (next) next.classList.add('current');
+}
+
+/* ============================================================ 进度 */
+
+let saveTimer = 0;
+
+function currentRatio() {
+  const main = $('#reader-main');
+  const max = main.scrollHeight - main.clientHeight;
+  return max > 0 ? Math.min(1, Math.max(0, main.scrollTop / max)) : 0;
+}
+
+function saveProgress() {
+  if (!state.book) return;
+  const ratio = currentRatio();
+  let data;
+  if (state.mode === 'flow') {
+    data = { mode: 'flow', floor: visibleFloorIdx(), ratio, ch: state.chapter };
+  } else if (S.autoFlow) {
+    // 连续阅读：记"读到的章 + 章内像素偏移"，恢复时直接回到那一段
+    const cur = visibleChapter();
+    data = { mode: 'auto', ch: cur, offset: Math.round(offsetInChapter(cur)), ratio };
+  } else {
+    data = { mode: 'op', ch: state.chapter, ratio };
+  }
+  localStorage.setItem('anke.progress.' + state.book.id, JSON.stringify(data));
+
+  // 历史跟着"当前读到的章"走：连续阅读往后翻了很多章，历史不能停在最初打开那一章
+  if (state.mode === 'op') {
+    const cur = S.autoFlow ? data.ch : state.chapter;
+    if (cur !== state.lastRecorded) {
+      const title = (state.book.chapters[cur] || {}).title || ('第 ' + (cur + 1) + ' 章');
+      recordHistory(state.book.id, cur, title);
+      state.lastRecorded = cur;
+    }
+  }
+}
+
+/** 连续阅读时，屏幕 30% 高度处落在哪一章。 */
+function visibleChapter() {
+  const main = $('#reader-main');
+  const mark = Math.round(main.clientHeight * 0.3);
+  const secs = $$('#chapter .ch-section');
+  let cur = state.chapter;
+  for (const s of secs) {
+    if (s.getBoundingClientRect().top - main.getBoundingClientRect().top <= mark) cur = Number(s.dataset.ch);
+    else break;
+  }
+  return cur;
+}
+
+function coverOf(sec) {
+  const main = $('#reader-main');
+  const rect = sec.getBoundingClientRect();
+  const top = rect.top - main.getBoundingClientRect().top + main.scrollTop;
+  return { top, height: rect.height };
+}
+
+/** 当前章已经滚过了多少像素。 */
+function offsetInChapter(ch) {
+  const sec = $(`#chapter .ch-section[data-ch="${ch}"]`);
+  if (!sec) return 0;
+  const main = $('#reader-main');
+  const c = coverOf(sec);
+  return Math.max(0, Math.min(main.scrollTop - c.top, Math.max(0, c.height - 80)));
+}
+
+function visibleFloorIdx() {
+  const main = $('#reader-main');
+  const mark = Math.round(main.clientHeight * 0.3);
+  const items = $$('.flow-item');
+  let idx = state.flowStart;
+  for (const it of items) {
+    if (it.getBoundingClientRect().top - main.getBoundingClientRect().top <= mark) idx = Number(it.dataset.idx);
+    else break;
+  }
+  return idx;
+}
+
+function updatePercent() {
+  if (!state.book) return;
+  if (state.mode === 'flow') {
+    const pct = Math.round(((state.flowStart || 0) / Math.max(1, state.flowTotal || 1)) * 100);
+    $('#btn-percent').textContent = pct + '%';
+    $('#progress-fill').style.width = pct + '%';
+    return;
+  }
+  const total = state.book.chapters.length || 1;
+  const cur = S.autoFlow ? visibleChapter() + currentRatio() : state.chapter + currentRatio();
+  const pct = Math.min(100, Math.round((cur / total) * 100));
+  $('#btn-percent').textContent = pct + '%';
+  $('#progress-fill').style.width = pct + '%';
+}
+
+function bindScroll() {
+  const main = $('#reader-main');
+  let lastY = 0;
+  let ticking = false;
+
+  main.addEventListener(
+    'scroll',
+    () => {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => {
+        ticking = false;
+        const y = main.scrollTop;
+        const view = $('#view-reader');
+        state.lastScrollAt = Date.now();
+        if (state.tapTimer) { clearTimeout(state.tapTimer); state.tapTimer = 0; }
+        lastY = y;
+        if (state.jumpLandedEl && Date.now() - (state.jumpLandedAt || 0) > 600) {
+          state.jumpLandedEl.classList.remove('jump-landed');
+          state.jumpLandedEl = null;
+        }
+
+        // 原帖模式触底加载
+        if (state.mode === 'flow' && state.flowHasMore) {
+          if (main.scrollTop + main.clientHeight > main.scrollHeight - 700) {
+            state.flowHasMore = false;
+            loadFlow(state.flowEnd);
+          }
+        }
+        // 连续阅读：顶栏章节名要跟着可见章节走
+        if (S.autoFlow && state.mode === 'op') {
+          const cur = visibleChapter();
+          if (cur !== state.chapter) {
+            state.chapter = cur;
+            const t = (state.book.chapters[cur] || {}).title;
+            if (t) $('#reader-chapter').textContent = t;
+            markToc();
+            pruneChapters();
+          }
+        }
+        updatePercent();
+      });
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(saveProgress, 450);
+    },
+    { passive: true },
+  );
+
+  // 标题栏只跟手指方向走。
+  // 合成长度变化（图片加载重排、连读追加、回收章节的滚动补偿、恢复阅读位置）都会让 scrollTop 假跳，
+  // 用它们判方向就会在往下读的时候把标题栏顶出来；手指方向不会骗人。
+  let tLastY = null;
+  let tAcc = 0;
+  let tMoved = 0;
+  main.addEventListener('touchstart', (e) => {
+    clearTimeout(state.tapTimer);
+    state.tapTimer = 0;
+    if (!e.touches || e.touches.length !== 1) { tLastY = null; return; }
+    tLastY = e.touches[0].clientY;
+    tAcc = 0;
+    tMoved = 0;
+  }, { passive: true });
+  main.addEventListener('touchmove', (e) => {
+    if (tLastY == null || !e.touches || e.touches.length !== 1) return;
+    const cy = e.touches[0].clientY;
+    const dy = cy - tLastY; // 手指往下为正
+    tLastY = cy;
+    tMoved += Math.abs(dy);
+    tAcc += dy;
+    // 标题栏只看手指方向；滚动位置别的用途（连续阅读、进度）照旧，但不参与这里的判断
+    const view = $('#view-reader');
+    if (tAcc <= -12) {
+      tAcc = 0;
+      if (!view.classList.contains('chrome-hidden')) {
+        view.classList.add('chrome-hidden');
+        console.log('[chrome] hide by finger-up');
+      }
+    } else if (tAcc >= 24 && main.scrollTop > 40) {
+      tAcc = 0;
+      if (view.classList.contains('chrome-hidden')) {
+        view.classList.remove('chrome-hidden');
+        console.log('[chrome] show by finger-down');
+      }
+    }
+  }, { passive: true });
+  main.addEventListener('touchend', () => {
+    state.lastTouchMoved = tMoved;
+    tLastY = null;
+  }, { passive: true });
+
+  // 播放条：点按钮播放/暂停，点进度条跳转
+  main.addEventListener('click', (e) => {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    const btn = t.closest('.np-btn');
+    if (btn) {
+      const audio = btn.closest('.nga-player').querySelector('audio');
+      if (!audio) return;
+      if (audio.paused) playAudio(audio);
+      else audio.pause();
+      return;
+    }
+    const track = t.closest('.np-track');
+    if (track) {
+      const audio = track.closest('.nga-player').querySelector('audio');
+      if (!audio || !isFinite(audio.duration) || audio.duration <= 0) return;
+      const r = track.getBoundingClientRect();
+      const ratio = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
+      audio.currentTime = ratio * audio.duration;
+      npPaint(audio);
+    }
+  });
+
+  // 媒体事件不冒泡，用捕获阶段统一接
+  ['play', 'pause', 'timeupdate', 'loadedmetadata', 'durationchange', 'ended'].forEach((ev) => {
+    main.addEventListener(ev, (e) => {
+      const el = e.target;
+      if (!el || el.tagName !== 'AUDIO') return;
+      if (ev === 'play') stopOtherAudio(el);
+      npPaint(el);
+    }, true);
+  });
+
+  // WebView 的媒体请求不经过 shouldInterceptRequest，<audio src="/img?u=…"> 拉不到数据。
+  // 所以点播放时先用 fetch 把音频取成 blob（fetch 是走拦截器的），再交给播放器。
+  main.addEventListener(
+    'play',
+    (e) => {
+      const el = e.target;
+      if (el && el.tagName === 'AUDIO') hydrateAudio(el);
+    },
+    true,
+  );
+
+  main.addEventListener('click', (e) => {
+    // 引用摘录：点一下滚到被引用的那条评论
+    const ex = e.target.closest('.quote-excerpt');
+    if (ex) {
+      const pid = ex.getAttribute('data-jump');
+      const target = pid && document.getElementById('pid' + pid);
+      if (target) {
+        rememberJump();
+        flashJump(target);
+        showJumpBack();
+        return;
+      }
+    }
+    // 章末评论折叠（委托，连续阅读追加的章节也生效）
+    const head = e.target.closest('.comments-head');
+    if (head) {
+      const sec = head.closest('.comments');
+      if (sec) sec.dataset.open = sec.dataset.open === 'true' ? 'false' : 'true';
+      return;
+    }
+    // 正文图片点开大图
+    const pic = e.target.closest('.nga-img');
+    if (pic) {
+      e.stopPropagation();
+      openLightbox(pic.src);
+      return;
+    }
+    const reply = e.target.closest('a.reply-to');
+    if (reply) {
+      e.preventDefault();
+      const pid = (reply.getAttribute('href') || '').match(/\d+/);
+      const pidN = pid ? Number(pid[0]) : 0;
+      if (!pidN) return;
+      const here = document.getElementById('pid' + pidN);
+      if (here) {
+        rememberJump();
+        flashJump(here);
+        showJumpBack();
+        return;
+      }
+      // 不在本章 → 查它在哪一章，跳过去，并给出「返回原处」
+      (async () => {
+        try {
+          jumpFrom = {
+            ch: state.chapter,
+            offset: $('#reader-main').scrollTop,
+            lastLoaded: state.lastLoaded ?? state.chapter,
+          };
+          const r = await api(`/api/books/${encodeURIComponent(state.book.id)}/find?pid=${pidN}`);
+          if (!r.ok) {
+            jumpFrom = null;
+            toast('找不到被引用的楼层');
+            return;
+          }
+          await openChapter(r.ch);
+          requestAnimationFrame(() => {
+            const t = document.getElementById('pid' + pidN);
+            if (t) {
+              flashJump(t);
+              showJumpBack();
+              toast('已跳到第 ' + (r.ch + 1) + ' 章，点右下角可返回', 2600);
+            } else {
+              toast(`已跳到第 ${r.ch + 1} 章，但没找到那一楼`);
+              jumpFrom = null;
+              hideJumpBack();
+            }
+          });
+        } catch (err) {
+          jumpFrom = null;
+          hideJumpBack();
+          toast('跳转失败：' + err.message);
+        }
+      })();
+      return;
+    }
+    if (e.target.closest('a, summary, img, button, .nga-player')) return;
+    if (Date.now() - (state.lastScrollAt || 0) < 300) return;
+    if ((state.lastTouchMoved || 0) > 8) return;
+    // 只有屏幕正中间那一格（横竖各中间 1/3）才切换标题栏，
+    // 上下左右四条边带安静下来，避免「想滚动之前习惯性按一下」把它按出来。
+    const box = main.getBoundingClientRect();
+    const fx = (e.clientX - box.left) / Math.max(1, box.width);
+    const fy = (e.clientY - box.top) / Math.max(1, box.height);
+    if (fx < 1 / 3 || fx > 2 / 3 || fy < 1 / 3 || fy > 2 / 3) {
+      console.log(`[chrome] tap ignored fx=${fx.toFixed(2)} fy=${fy.toFixed(2)}`);
+      return;
+    }
+    // 轻点不立刻切换，先挂 180ms；这期间任何触摸/滚动都会取消。
+    clearTimeout(state.tapTimer);
+    state.tapTimer = setTimeout(() => {
+      state.tapTimer = 0;
+      const view = $('#view-reader');
+      view.classList.toggle('chrome-hidden');
+      console.log('[chrome] toggle by tap(center)');
+    }, 180);
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) saveProgress();
+  });
+}
+
+/** 自定义播放条：按钮/进度/时间都跟主题走，原生控件做不到。 */
+function npTime(sec) {
+  if (!isFinite(sec) || sec < 0) return '--:--';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return m + ':' + String(s).padStart(2, '0');
+}
+
+function npPaint(audio) {
+  const wrap = audio.closest('.nga-player');
+  if (!wrap) return;
+  const btn = wrap.querySelector('.np-btn');
+  const cur = wrap.querySelector('.np-cur');
+  const dur = wrap.querySelector('.np-dur');
+  const fill = wrap.querySelector('.np-fill');
+  if (btn) btn.textContent = audio.paused ? '▶' : '❚❚';
+  if (cur) cur.textContent = npTime(audio.currentTime || 0);
+  if (dur) dur.textContent = npTime(audio.duration);
+  if (fill) {
+    const pct = isFinite(audio.duration) && audio.duration > 0
+      ? (audio.currentTime / audio.duration) * 100 : 0;
+    fill.style.width = pct.toFixed(1) + '%';
+  }
+}
+
+/** 同一页只留一个在响：播新的之前把别的都停掉。 */
+function stopOtherAudio(current) {
+  document.querySelectorAll('#reader-main audio').forEach((a) => {
+    if (a !== current && !a.paused) a.pause();
+  });
+}
+
+/**
+ * 点播放。
+ * 没水化过的音频要先 fetch 成 blob（WebView 的媒体请求绕不过拦截器），
+ * 这时候不能先调 play()——紧接着换 src 会让上一笔 play() 被中断，
+ * 抛 "interrupted by a new load request"（其实照常能放）。
+ */
+async function playAudio(audio) {
+  stopOtherAudio(audio);
+  if (audio.dataset.hydrated !== '1') {
+    audio.dataset.wantPlay = '1';
+    await hydrateAudio(audio);
+    return;
+  }
+  try {
+    await audio.play();
+  } catch (err) {
+    if (err.name !== 'AbortError') toast('播放失败：' + err.message);
+  }
+}
+
+/** 把走 /img 代理的音频取成 blob 再喂给 <audio>，取完才播。 */
+async function hydrateAudio(el) {
+  if (el.dataset.hydrated === '1' || el.dataset.hydrating === '1') return;
+  const src = el.getAttribute('src') || '';
+  if (!src.startsWith('/img?') && !src.startsWith('/media?')) return;
+  el.dataset.hydrating = '1';
+  try {
+    const r = await fetch(src);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const blob = await r.blob();
+    if (!blob.size) throw new Error('没有数据');
+    el.dataset.hydrated = '1';
+    el.src = URL.createObjectURL(blob);
+    if (el.dataset.wantPlay) {
+      delete el.dataset.wantPlay;
+      try {
+        await el.play();
+      } catch (err) {
+        if (err.name !== 'AbortError') toast('播放失败：' + err.message);
+      }
+    }
+  } catch (err) {
+    toast('音频加载失败：' + err.message);
+  } finally {
+    delete el.dataset.hydrating;
+  }
+}
+/* ============================================================ 引用跳转 */
+
+let jumpFrom = null;
+
+let flashTimer = 0;
+
+/** 记下当前位置：跳走之后「返回原处」能回来。 */
+function rememberJump() {
+  jumpFrom = {
+    ch: state.chapter,
+    offset: $('#reader-main').scrollTop,
+    lastLoaded: state.lastLoaded ?? state.chapter,
+  };
+}
+
+function flashJump(el) {
+  if (!el) return;
+  // 目标是评论区的楼、而评论区正收着的话，先展开，不然滚过去也看不见
+  const cs = el.closest('.comments');
+  if (cs && cs.dataset.open !== 'true') cs.dataset.open = 'true';
+  // 先跳到位再高亮：目标在很远的楼层时，smooth 滚动期间动画早就播完了
+  el.scrollIntoView({ behavior: 'auto', block: 'center' });
+  el.classList.remove('reply-flash', 'jump-landed');
+  void el.offsetWidth; // 触发重排，保证动画能重放
+  console.log('[jump] flash ' + (el.id || el.className));
+  requestAnimationFrame(() => {
+    el.classList.add('reply-flash');
+    // 常驻标记：用户自己滚动之前一直留着，滚动之后才摘掉
+    el.classList.add('jump-landed');
+    state.jumpLandedEl = el;
+    state.jumpLandedAt = Date.now();
+    clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => el.classList.remove('reply-flash'), 2600);
+  });
+}
+
+function showJumpBack() {
+  const btn = $('#jump-back');
+  if (btn) btn.hidden = !jumpFrom;
+}
+
+function hideJumpBack() {
+  const btn = $('#jump-back');
+  if (btn) btn.hidden = true;
+}
+
+/* ============================================================ 图片查看 */
+
+function openLightbox(src) {
+  let box = $('#lightbox');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'lightbox';
+    box.style.cssText =
+      'position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.92);display:grid;place-items:center;padding:16px;opacity:0;transition:opacity .2s';
+    box.innerHTML = '<img style="max-width:100%;max-height:100%;object-fit:contain">';
+    box.addEventListener('click', () => {
+      box.style.opacity = '0';
+      setTimeout(() => box.remove(), 200);
+    });
+    document.body.appendChild(box);
+  }
+  box.querySelector('img').src = src;
+  requestAnimationFrame(() => (box.style.opacity = '1'));
+}
+
+/* ============================================================ 事件绑定 */
+
+function bindEvents() {
+  bindScroll();
+
+  $('#btn-back').addEventListener('click', () => history.back());
+  $('#btn-toc').addEventListener('click', openToc);
+  $('#btn-percent').addEventListener('click', openToc);
+
+  const jb = $('#jump-back');
+  if (jb) {
+    jb.addEventListener('click', async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!jumpFrom) {
+        hideJumpBack();
+        toast('没有可返回的位置');
+        return;
+      }
+      const { ch, offset, lastLoaded } = jumpFrom;
+      jumpFrom = null;
+      hideJumpBack();
+      toast('返回第 ' + (ch + 1) + ' 章', 1800);
+      try {
+        await openChapter(ch);
+        // 连续阅读时原位置可能在"后面被追加的章节"里，先把那些章补回来，再滚过去
+        if (S.autoFlow && Number.isFinite(lastLoaded)) {
+          let guard = 0;
+          while (state.lastLoaded < lastLoaded && guard++ < 60) {
+            const before = state.lastLoaded;
+            await appendNextChapter();
+            if (state.lastLoaded === before) break;
+          }
+        }
+        requestAnimationFrame(() => {
+          const main = $('#reader-main');
+          main.scrollTop = Number.isFinite(offset) ? Math.max(0, offset) : 0;
+        });
+      } catch (e) {
+        toast('返回失败：' + e.message);
+      }
+    });
+  }
+  $('#btn-prev').addEventListener('click', () => {
+    if (state.mode === 'flow') return;
+    if (state.chapter > 0) openChapter(state.chapter - 1);
+  });
+  $('#btn-next').addEventListener('click', () => {
+    if (state.mode === 'flow') return;
+    if (state.book && state.chapter < state.book.chapters.length - 1) openChapter(state.chapter + 1);
+  });
+
+  $('#toc-close').addEventListener('click', () => requestClose());
+  $('#toc-mask').addEventListener('click', () => requestClose());
+  // 目录项是分批插入的，逐个绑定会越来越慢：一次委托到容器上
+  const tocListEl = $('#toc-list');
+  if (tocListEl) {
+    tocListEl.addEventListener('click', (e) => {
+      const item = e.target.closest && e.target.closest('.toc-item');
+      if (!item) return;
+      requestClose();
+      // 目录跳章也算一次跳转：记下原处，右上角给「返回原处」
+      rememberJump();
+      openChapter(Number(item.dataset.i)).then(() => showJumpBack());
+    });
+  }
+
+  $$('#mode-switch button').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const mode = btn.dataset.mode;
+      if (mode === state.mode) return;
+      requestClose();
+      if (mode === 'flow') {
+        const p = bookProgress(state.book);
+        await openFlow(p && p.mode === 'flow' ? p.floor || 0 : 0);
+      } else {
+        const p = bookProgress(state.book);
+        await openChapter(p ? p.ch || 0 : 0, { ratio: p ? p.ratio || 0 : 0, offset: p ? p.offset || 0 : 0 });
+      }
+    }),
+  );
+
+  // ---- 设置面板
+  $('#btn-settings').addEventListener('click', async () => {
+    await loadConfigIntoForm();
+    openLayer($('#sheet-settings'), '#settings-mask');
+  });
+  $('#settings-mask').addEventListener('click', () => requestClose());
+
+  $('#set-fs').addEventListener('input', (e) => { S.fs = Number(e.target.value); saveSettings(); });
+  $('#set-lh').addEventListener('input', (e) => { S.lh = Number(e.target.value); saveSettings(); });
+  $('#set-pg').addEventListener('input', (e) => { S.pg = Number(e.target.value); saveSettings(); });
+  $('#set-w').addEventListener('input', (e) => { S.width = Number(e.target.value); saveSettings(); });
+  $('#set-comments').addEventListener('change', (e) => { S.commentsOpen = e.target.checked; saveSettings(); });
+  $('#set-merge').addEventListener('change', (e) => {
+    S.merge = e.target.checked;
+    saveSettings();
+    api('/api/config', { method: 'POST', body: { mergeShortFloors: S.merge } }).catch(() => {});
+  });
+
+  // ---- 自动更新
+  const auSwitch = $('#set-autoupdate');
+  if (auSwitch) {
+    auSwitch.addEventListener('change', (e) => {
+      S.autoUpdate = e.target.checked;
+      saveSettings();
+      if (S.autoUpdate) {
+        toast('已开启：查出新楼会自动补下，书架标签会留到你打开那本书');
+        // 打开开关时清掉检查缓存，让书架立刻重新查一遍
+        for (const b of state.shelf || []) {
+          try { localStorage.removeItem(CHECK_KEY(b.id)); } catch (e) { /* 忽略 */ }
+        }
+        refreshUpdates();
+      } else {
+        toast('已关闭自动更新，只标「有更新」');
+      }
+    });
+  }
+
+  // ---- 连续阅读
+  const afSwitch = $('#set-autoflow');
+  if (afSwitch) {
+    afSwitch.addEventListener('change', (e) => {
+      S.autoFlow = e.target.checked;
+      saveSettings();
+      toast(S.autoFlow ? '已开启连续阅读：滑到底自动接下一章' : '已关闭连续阅读');
+      if (S.autoFlow && state.book && state.mode === 'op') {
+        // 开启时如果已经接近底部，立刻接下一章
+        const main = $('#reader-main');
+        if (main.scrollTop + main.clientHeight > main.scrollHeight - 1200) appendNextChapter();
+      }
+    });
+  }
+
+  // ---- 阅读历史
+  const openHist = () => {
+    renderHistorySheet();
+    openLayer($('#sheet-history'), '#hist-mask');
+  };
+  const btnHist = $('#btn-history');
+  if (btnHist) btnHist.addEventListener('click', openHist);
+  const btnUpdateAll = $('#btn-update-all');
+  if (btnUpdateAll) btnUpdateAll.addEventListener('click', () => updateAllBooks(btnUpdateAll));
+  const btnHistAll = $('#btn-hist-all');
+  if (btnHistAll) btnHistAll.addEventListener('click', openHist);
+  const histMask = $('#hist-mask');
+  if (histMask) histMask.addEventListener('click', () => requestClose());
+  const btnCloseHist = $('#btn-close-hist');
+  if (btnCloseHist) btnCloseHist.addEventListener('click', () => requestClose());
+  const btnClearHist = $('#btn-clear-hist');
+  if (btnClearHist) {
+    btnClearHist.addEventListener('click', () => {
+      clearHistory();
+      toast('已清空阅读历史');
+    });
+  }
+
+  $$('#set-font button').forEach((b) =>
+    b.addEventListener('click', () => { S.font = b.dataset.font; saveSettings(); }),
+  );
+  $$('#set-theme .sw').forEach((b) =>
+    b.addEventListener('click', () => { S.theme = b.dataset.theme; saveSettings(); }),
+  );
+
+  // 书架批量管理：全选 / 删除所选 / 退出
+  const mbAll = $('#mb-all');
+  if (mbAll) {
+    mbAll.addEventListener('click', () => {
+      if (state.picked.size === state.shelf.length) state.picked = new Set();
+      else state.picked = new Set(state.shelf.map((b) => b.id));
+      $$('.book-card').forEach((c) => c.classList.toggle('picked', state.picked.has(c.dataset.id)));
+      renderManageBar();
+    });
+  }
+  const mbDel = $('#mb-delete');
+  if (mbDel) mbDel.addEventListener('click', deletePicked);
+  const mbExit = $('#mb-exit');
+  if (mbExit) mbExit.addEventListener('click', exitManage);
+  // 清理「把某楼提取成测试书」生成的小书
+  const cleanTests = $('#btn-clean-tests');
+  if (cleanTests) {
+    cleanTests.addEventListener('click', async () => {
+      let n = 0;
+      try {
+        n = (await api('/api/tests')).count || 0;
+      } catch (e) {
+        toast('查不到测试书数量');
+        return;
+      }
+      if (!n) return;
+      if (!confirm(`删除 ${n} 本测试书？`)) return;
+      try {
+        const r = await api('/api/tests', { method: 'DELETE' });
+        // 连同它们在「最近阅读」和进度里的记录一起清掉
+        saveHistory(loadHistory().filter((x) => !String(x.id).startsWith('test-')));
+        await refreshShelf();
+        renderShelf();
+        cleanTests.style.display = 'none';
+        toast(`已清理 ${r.deleted} 本测试书`);
+      } catch (e) {
+        toast('清理失败：' + e.message);
+      }
+    });
+  }
+  $('#btn-save-cfg').addEventListener('click', async () => {
+    const body = {
+      cookie: $('#cookie-box').value.trim(),
+      uid: $('#cfg-uid').value.trim(),
+      cid: $('#cfg-cid').value.trim(),
+      ua: $('#cfg-ua').value.trim(),
+    };
+    try {
+      const r = await api('/api/config', { method: 'POST', body });
+      state.configured = r.configured;
+      $('#cfg-status').textContent = r.configured ? '已保存，uid = ' + r.uid : '已保存，但 uid/cid 不完整';
+      toast('已保存');
+      $('#cookie-box').value = '';
+    } catch (e) {
+      toast('保存失败：' + e.message);
+    }
+  });
+
+  $('#btn-test-cfg').addEventListener('click', async () => {
+    const tid = prompt('输入一个帖子 tid 用于测试（可留空取消）');
+    if (!tid) return;
+    $('#cfg-status').textContent = '测试中…';
+    try {
+      const r = await api('/api/config/test', { method: 'POST', body: { tid: tid.replace(/\D/g, '') } });
+      $('#cfg-status').textContent = r.ok ? `连接正常：${r.title}（${r.author}，共 ${r.totalPage} 页）` : '连接失败：' + r.error;
+    } catch (e) {
+      $('#cfg-status').textContent = '连接失败：' + e.message;
+    }
+  });
+
+  // ---- 应用内登录（只有 APK 里存在这个桥）
+  const native = window.AnkeNative || null;
+  if (native) {
+    const row = $('#row-nga-login');
+    if (row) row.style.display = '';
+    const btn = $('#btn-nga-login');
+    if (btn) {
+      btn.addEventListener('click', () => {
+        try {
+          native.openNgaLogin();
+        } catch (e) {
+          toast('打不开登录页：' + e.message);
+        }
+      });
+    }
+  }
+
+  $('#btn-demo').addEventListener('click', async () => {
+    await api('/api/demo', { method: 'POST' });
+    requestClose();
+    await refreshShelf();
+    toast('演示书已生成');
+  });
+
+  $('#btn-rebuild').addEventListener('click', async () => {
+    if (!state.book) return;
+    try {
+      const r = await api(`/api/books/${encodeURIComponent(state.book.id)}/rebuild`, { method: 'POST' });
+      await openBook(state.book.id, state.chapter);
+      toast(`已重排为 ${r.chapters} 章`);
+    } catch (e) {
+      toast('重排失败：' + e.message);
+    }
+  });
+
+  // ---- 添加帖子
+  $('#btn-add').addEventListener('click', () => openLayer($('#sheet-add'), '#add-mask'));
+  $('#add-mask').addEventListener('click', () => requestClose());
+  $('#btn-cancel-import').addEventListener('click', () => requestClose());
+  $('#btn-do-import').addEventListener('click', startImport);
+
+  // ---- 书籍菜单
+  $('#btn-bookmenu').addEventListener('click', () => {
+    if (!state.book) return;
+    $('#bm-title').textContent = state.book.title;
+    const afBtn = $('#bm-autoflow');
+    if (afBtn) afBtn.textContent = '连续阅读：' + (S.autoFlow ? '开' : '关');
+    openLayer($('#sheet-bookmenu'), '#bookmenu-mask');
+  });
+
+  const bmAf = $('#bm-autoflow');
+  if (bmAf) {
+    bmAf.addEventListener('click', () => {
+      S.autoFlow = !S.autoFlow;
+      saveSettings();
+      bmAf.textContent = '连续阅读：' + (S.autoFlow ? '开' : '关');
+      toast(S.autoFlow ? '已开启连续阅读：滑到底自动接下一章' : '已关闭连续阅读');
+      if (S.autoFlow && state.book && state.mode === 'op') {
+        const main = $('#reader-main');
+        if (main.scrollTop + main.clientHeight > main.scrollHeight - 1200) appendNextChapter();
+      }
+    });
+  }
+  $('#bookmenu-mask').addEventListener('click', () => requestClose());
+  $('#bm-settings').addEventListener('click', async () => {
+    requestClose();
+    await loadConfigIntoForm();
+    openLayer($('#sheet-settings'), '#settings-mask');
+  });
+  $('#bm-update').addEventListener('click', async () => {
+    requestClose();
+    if (state.book.demo) return toast('演示书不能更新');
+    try {
+      const { taskId } = await api(`/api/books/${encodeURIComponent(state.book.id)}/update`, { method: 'POST' });
+      toast('开始检查更新…');
+      const r = await pollTask(taskId, () => {});
+      toast(r.error ? '更新失败：' + r.error : r.detail || '已更新');
+      if (!r.error) await openBook(state.book.id, state.chapter);
+    } catch (e) {
+      toast('更新失败：' + e.message);
+    }
+  });
+  const bmFix = $('#bm-fixnames');
+  if (bmFix) {
+    bmFix.addEventListener('click', async () => {
+      requestClose();
+      if (!state.book) return;
+      if (state.book.demo) return toast('演示书不用修');
+      try {
+        const { taskId } = await api(`/api/books/${encodeURIComponent(state.book.id)}/fixnames`, { method: 'POST' });
+        toast('正在重抓名字与头像…', 2000);
+        const r = await pollTask(taskId, () => {});
+        toast(r.detail || '修复完成', 3200);
+        await openBook(state.book.id, state.chapter);
+      } catch (e) {
+        toast('修复失败：' + e.message, 3600);
+      }
+    });
+  }
+
+  $('#bm-reload').addEventListener('click', async () => {
+    requestClose();
+    if (state.book.demo) return toast('演示书不能重下');
+    const id = state.book.id;
+    const ch = state.chapter;
+    if (!confirm('重新下载会整本重抓一遍，覆盖书里的内容（阅读进度保留）。继续？')) return;
+    try {
+      const { taskId } = await api(`/api/books/${encodeURIComponent(id)}/reload`, { method: 'POST' });
+      toast('开始重新下载…', 1500);
+      let lastPct = -1;
+      const r = await pollTask(taskId, (t) => {
+        const pct = t.total ? Math.floor((t.current / t.total) * 100) : 0;
+        if (pct >= lastPct + 10) { lastPct = pct; toast(t.stage, 1600); }
+      });
+      toast(r.detail ? `重下完成：${r.detail}` : '重下完成', 3000);
+      await openBook(id, ch);
+    } catch (e) {
+      // 失败就失败，不再自动重试：直接把原因摆出来
+      toast('下载失败：' + e.message, 4200);
+    }
+  });
+
+  $('#bm-rebuild').addEventListener('click', async () => {
+    requestClose();
+    try {
+      const r = await api(`/api/books/${encodeURIComponent(state.book.id)}/rebuild`, { method: 'POST' });
+      await openBook(state.book.id, 0);
+      toast(`已重排为 ${r.chapters} 章`);
+    } catch (e) {
+      toast('重排失败：' + e.message);
+    }
+  });
+
+  // 跳到指定楼号：作者在帖子里会写「608楼有音乐」这类提示，直接输楼号定位
+  const bmLou = $('#bm-lou');
+  if (bmLou) {
+    bmLou.addEventListener('click', async () => {
+      requestClose();
+      const raw = prompt('跳到第几楼？（帖子里显示的楼层号）', '');
+      if (raw == null) return;
+      const lou = Number(String(raw).replace(/[^\d]/g, ''));
+      if (!Number.isFinite(lou) || lou < 0) {
+        toast('楼号要填数字');
+        return;
+      }
+      try {
+        const r = await api(
+          `/api/books/${encodeURIComponent(state.book.id)}/find?lou=${lou}`,
+        );
+        if (!r.ok) {
+          toast(`没找到第 ${lou} 楼`);
+          return;
+        }
+        await openChapter(r.ch);
+        requestAnimationFrame(() => {
+          const el = r.pid != null ? document.getElementById('pid' + r.pid) : null;
+          if (el) flashJump(el);
+          if (r.exact) {
+            toast(`第 ${lou} 楼在第 ${r.ch + 1} 章`, 2600);
+          } else {
+            toast(
+              `第 ${lou} 楼没有下载（这本书只下了部分楼层），已定位到它所在的第 ${r.ch + 1} 章`,
+              3600,
+            );
+          }
+        });
+      } catch (e) {
+        toast('定位失败：' + e.message);
+      }
+    });
+  }
+
+  // 把某一楼（含前后楼）重新抓取渲染成独立小书，方便反复验证排版 / 媒体
+  const bmExtract = $('#bm-extract');  if (bmExtract) {
+    bmExtract.addEventListener('click', async () => {
+      requestClose();
+      const raw = prompt('把第几楼提取成测试书？（会重新从 NGA 抓这一页）', '');
+      if (raw == null) return;
+      const lou = Number(String(raw).replace(/[^\d]/g, ''));
+      if (!Number.isFinite(lou) || lou < 0) {
+        toast('楼号要填数字');
+        return;
+      }
+      toast('正在抓取…', 6000);
+      try {
+        const r = await api(
+          `/api/books/${encodeURIComponent(state.book.id)}/extract?lou=${lou}&span=1`,
+        );
+        if (!r.ok) {
+          toast('提取失败');
+          return;
+        }
+        history.back();
+        await refreshShelf();
+        renderShelf();
+        toast(`已生成测试书：${r.floors} 楼 / ${r.chapters} 章`, 3200);
+      } catch (e) {
+        toast('提取失败：' + e.message);
+      }
+    });
+  }
+
+  // 临时诊断：把当前章的原始 BBCode 打到 logcat（第 268 章这类"只有文字"的音乐问题用）
+  const bmDiag = $('#bm-rawdiag');
+  if (bmDiag) {
+    bmDiag.addEventListener('click', async () => {
+      requestClose();
+      try {
+        const r = await api(
+          `/api/books/${encodeURIComponent(state.book.id)}/rawdiag?ch=${state.chapter}`,
+        );
+        toast(`已写入日志：第 ${r.page} 页，命中 ${r.hits} 楼`, 3200);
+      } catch (e) {
+        toast('诊断失败：' + e.message);
+      }
+    });
+  }
+  $('#bm-delete').addEventListener('click', async () => {
+    requestClose();
+    if (!confirm('从书架删除这本书？（不影响 NGA 原帖）')) return;
+    const goneId = state.book.id;
+    await api('/api/books/' + encodeURIComponent(goneId), { method: 'DELETE' });
+    forgetLocalBook(goneId);
+    history.back();
+  });
+}
+
+/** 书删了，本地的进度和「最近阅读」记录也得跟着删，否则点了会提示书不存在。 */
+function forgetLocalBook(id) {
+  try {
+    localStorage.removeItem('anke.progress.' + id);
+  } catch {
+    /* 忽略 */
+  }
+  saveHistory(loadHistory().filter((x) => x.id !== id));
+}
+
+async function loadConfigIntoForm() {
+  try {
+    const st = await api('/api/state');
+    $('#cfg-uid').value = st.uid || '';
+    $('#cfg-ua').value = st.ua || '';
+    $('#cfg-status').textContent = st.configured ? '已保存凭据' : '尚未配置（只能看演示书）';
+    state.configured = st.configured;
+  } catch {
+    /* 忽略 */
+  }
+  // 有测试书才显示「清理测试书」
+  const cleanBtn = $('#btn-clean-tests');
+  if (cleanBtn) {
+    try {
+      const t = await api('/api/tests');
+      const n = t.count || 0;
+      cleanBtn.style.display = n ? '' : 'none';
+      cleanBtn.textContent = `清理测试书（${n} 本）`;
+    } catch {
+      cleanBtn.style.display = 'none';
+    }
+  }
+}
+
+/* ============================================================ 应用内登录回调 */
+
+/** 原生登录页（android/LoginActivity.kt）拿到 Cookie 返回后调用这里刷新表单。 */
+window.__ankeOnLogin = async () => {
+  await loadConfigIntoForm();
+  try {
+    const st = await api('/api/state');
+    if (!st.configured) {
+      toast('没取到 Cookie，确认网页里已经登录', 3500);
+      return;
+    }
+    const r = await api('/api/config/check');
+    if (r.ok) toast('登录成功：' + (r.detail || 'Cookie 有效'), 3000);
+    else toast('登录未生效：' + (r.error || '未知原因'), 5000);
+  } catch (e) {
+    toast('已拿到 Cookie，但自检失败：' + e.message, 4000);
+  }
+};
+
+/* ============================================================ 导入 */
+
+/** 从一段文字里抠出所有 tid：支持各种 NGA 域名、带参数的链接、以及纯数字。 */
+function parseTids(text) {
+  const out = [];
+  const seen = new Set();
+  const add = (v) => {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0 && !seen.has(n)) {
+      seen.add(n);
+      out.push(n);
+    }
+  };
+  const src = String(text || '');
+  // 1) 链接里的 ?tid= / &tid=
+  for (const m of src.matchAll(/[?&]tid=(\d+)/gi)) add(m[1]);
+  // 2) 单独出现的数字（行 / 空格 / 逗号 / 顿号分隔）
+  for (const tok of src.split(/[\s,，、;；]+/)) {
+    const m = tok.match(/^(\d{4,})$/);
+    if (m) add(m[1]);
+  }
+  // 3) 兜底：文字里夹着的 tid= 之外的 7 位以上数字（如"tid 41989465"）
+  if (!out.length) {
+    for (const m of src.matchAll(/\b(\d{6,})\b/g)) add(m[1]);
+  }
+  return out;
+}
+
+async function startImport() {
+  const tids = parseTids($('#add-tid').value);
+  if (!tids.length) return toast('请粘贴帖子链接或 tid');
+  // 已在书架里的帖子，重新下载会把旧的下回来覆盖掉，先确认
+  const dup = tids.filter((tid) => state.shelf.some((b) => String(b.id) === String(tid)));
+  if (dup.length) {
+    const msg = tids.length > 1
+      ? `其中 ${dup.length} 个帖子的书已在书架（${dup.join('、')}），重新下载会覆盖，继续？`
+      : `第 ${dup[0]} 号帖子的书已在书架，重新下载会覆盖，继续？`;
+    if (!confirm(msg)) return;
+  }
+  const btn = $('#btn-do-import');
+  btn.disabled = true;
+  $('#import-progress').hidden = false;
+  $('#import-fill').style.width = '4%';
+  const onlyOp = $('#add-onlyop').checked;
+  const maxPages = Number($('#add-pages').value || 0);
+  let done = 0;
+  const failed = [];
+  try {
+    for (let i = 0; i < tids.length; i++) {
+      const tid = tids[i];
+      const prefix = tids.length > 1 ? `(${i + 1}/${tids.length}) ` : '';
+      $('#import-status').textContent = `${prefix}正在创建任务…`;
+      try {
+        const { taskId } = await api('/api/import', {
+          method: 'POST',
+          body: { tid, onlyOp, maxPages },
+        });
+        await pollTask(taskId, (t) => {
+          const pct = t.total ? Math.round((t.current / t.total) * 100) : 6;
+          $('#import-fill').style.width = Math.max(4, pct) + '%';
+          $('#import-status').textContent =
+            `${prefix}${t.stage}${t.detail ? ' · ' + t.detail : ''}`;
+        });
+        done++;
+      } catch (e) {
+        failed.push(`${tid}：${e.message}`);
+        $('#import-status').textContent = `${prefix}下载失败：${e.message}`;
+      }
+      $('#import-fill').style.width =
+        Math.round(((i + 1) / tids.length) * 100) + '%';
+    }
+    await refreshShelf();
+    if (failed.length) {
+      toast(`完成 ${done} 个，失败 ${failed.length} 个：${failed[0]}`, 4200);
+      $('#import-status').textContent = `完成 ${done} 个，失败 ${failed.length} 个`;
+    } else {
+      toast(tids.length > 1 ? `已下载 ${done} 个帖子` : '下载完成，已加入书架', 3000);
+      requestClose();
+    }
+    // 下载完就停在书架，不自动跳进阅读页
+  } catch (e) {
+    $('#import-status').textContent = '下载失败：' + e.message;
+    toast('下载失败：' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function pollTask(taskId, onTick) {
+  for (let n = 0; n < 900; n++) {
+    const t = await api('/api/task?id=' + encodeURIComponent(taskId));
+    onTick && onTick(t);
+    if (t.error) throw new Error(t.error);
+    if (t.done) return t;
+    await new Promise((r) => setTimeout(r, 600));
+  }
+  throw new Error('任务超时');
+}
+
+/* ============================================================ 启动 */
+
+let booted = false;
+function start() {
+  if (booted) return;
+  booted = true;
+  boot();
+  const q = new URLSearchParams(location.search);
+  if (q.has('probe')) setTimeout(probe, 1200);
+  const open = q.get('open');
+  if (open) setTimeout(() => {
+    if (open === 'toc') openToc();
+    else if (open === 'settings') { loadConfigIntoForm(); openLayer($('#sheet-settings'), '#settings-mask'); }
+    else if (open === 'add') openLayer($('#sheet-add'), '#add-mask');
+    else if (open === 'bookmenu') openLayer($('#sheet-bookmenu'), '#bookmenu-mask');
+  }, 900);
+}
+
+document.addEventListener('DOMContentLoaded', start);
+if (document.readyState !== 'loading') start();
