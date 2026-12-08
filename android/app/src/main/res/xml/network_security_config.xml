@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- NGA 的图床（尤其是头像）经常给 http:// 链接，Android 9+ 默认禁止明文 HTTP，
+     结果头像和部分帖子图片全部加载失败。只对 NGA 自己的域名放开明文，其他照旧强制 HTTPS。 -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">nga.cn</domain>
+        <domain includeSubdomains="true">ngabbs.com</domain>
+        <domain includeSubdomains="true">ngacn.cc</domain>
+        <domain includeSubdomains="true">178.com</domain>
+    </domain-config>
+</network-security-config>
