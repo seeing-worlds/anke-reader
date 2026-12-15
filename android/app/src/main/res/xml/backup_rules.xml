@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 及以下的 Auto Backup：不把 NGA 登录 Cookie 备份到云端。 -->
+<full-backup-content>
+    <exclude domain="file" path="anke/config.json" />
+</full-backup-content>

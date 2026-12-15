@@ -1,0 +1,46 @@
+{
+  "code": 0,
+  "msg": "",
+  "tsubject": "测试帖",
+  "tauthor": "楼主",
+  "tauthorid": 42,
+  "forum_name": "二次元跑团综合",
+  "totalPage": 3,
+  "result": [
+    {
+      "pid": 1000,
+      "lou": 0,
+      "postdatetimestamp": 1767225600,
+      "content": "[b]第一楼[/b]\r\n[quote][pid=1001,1,1]Reply[/pid] Post by [uid=77]读者[/uid] (x)[/quote]",
+      "author": {
+        "uid": 42,
+        "username": "楼主",
+        "avatar": "http://img.nga.cn/a/42.jpg"
+      },
+      "comments": [
+        {
+          "pid": 1001,
+          "postdatetimestamp": 1767225700,
+          "content": "楼中楼",
+          "author": {
+            "uid": 77,
+            "username": "读者",
+            "avatar": ""
+          }
+        }
+      ]
+    },
+    {
+      "pid": 1002,
+      "lou": 1,
+      "postdatetimestamp": 1767225800,
+      "content": "读者的回复",
+      "author": {
+        "uid": 77,
+        "username": "读者",
+        "avatar": ""
+      },
+      "comments": []
+    }
+  ]
+}

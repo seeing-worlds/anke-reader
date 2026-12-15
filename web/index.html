@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>安科阅读器</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5">
+<meta name="theme-color" content="#f7f5f1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- ================= 书架 ================= -->
+<section id="view-shelf" class="view">
+  <header class="topbar flat">
+    <div class="grow"><div class="t1">安科书架</div><div class="t2" id="shelf-sub">把楼主的正文当章节读</div></div>
+    <button class="icon-btn" id="btn-update-all" aria-label="更新全部" title="更新全部">
+      <svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v5h-5"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-history" aria-label="阅读历史">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-add" aria-label="添加帖子">
+      <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-downloads" aria-label="下载" title="下载">
+      <svg viewBox="0 0 24 24"><path d="M12 4v10"/><path d="M8 10l4 4 4-4"/><path d="M5 19h14"/></svg>
+      <i class="dl-dot" id="dl-dot" hidden></i>
+    </button>
+    <button class="icon-btn" id="btn-settings" aria-label="设置">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.56 1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.65 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.65 1.7 1.7 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.56 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
+    </button>
+  </header>
+  <main class="scroll" id="shelf-list">
+    <div id="hist-wrap" hidden>
+      <div class="hist-head"><span>最近阅读</span><button id="btn-hist-all" class="hist-more">全部 ›</button></div>
+      <div class="hist-strip" id="hist-strip"></div>
+    </div>
+    <div id="shelf-books"><div class="empty">正在加载…</div></div>
+  </main>
+
+  <div class="manage-bar" id="manage-bar" hidden>
+    <span class="mb-count" id="mb-count">选择要处理的书籍</span>
+    <button class="mb-btn" id="mb-all">全选</button>
+    <button class="mb-btn" id="mb-reload">重新下载</button>
+    <button class="mb-btn danger" id="mb-delete">删除所选</button>
+    <button class="mb-btn" id="mb-exit">退出</button>
+  </div>
+</section>
+
+<!-- ================= 阅读器 ================= -->
+<section id="view-reader" class="view" hidden>
+  <div class="progress-line"><i id="progress-fill"></i></div>
+
+  <header class="topbar overlay" id="reader-top">
+    <button class="icon-btn" id="btn-back" aria-label="返回">
+      <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+    </button>
+    <div class="grow titles" id="reader-titles">
+      <div class="t1" id="reader-book">书名</div>
+      <div class="t2" id="reader-chapter">章节</div>
+    </div>
+    <button class="icon-btn" id="btn-toc" aria-label="目录">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+    </button>
+    <button class="icon-btn" id="btn-bookmenu" aria-label="更多">
+      <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
+    </button>
+  </header>
+
+  <main class="scroll reader-scroll" id="reader-main">
+    <article id="chapter" class="chapter"></article>
+    <nav class="chapter-nav" id="chapter-nav"></nav>
+  </main>
+
+  <footer class="bottombar overlay" id="reader-bottom">
+    <button id="btn-prev" class="nav-btn">‹ 上一章</button>
+    <button id="btn-percent" class="nav-btn mid">0%</button>
+    <button id="btn-next" class="nav-btn">下一章 ›</button>
+  </footer>
+
+  <button id="jump-back" class="jump-back" hidden>‹ 返回原处</button>
+</section>
+
+<!-- ================= 目录抽屉 ================= -->
+<div class="drawer-mask" id="toc-mask" hidden></div>
+<aside class="drawer" id="toc-drawer" hidden>
+  <header class="drawer-head">
+    <div>
+      <div class="d1" id="toc-title">目录</div>
+      <div class="d2" id="toc-meta"></div>
+    </div>
+    <button class="icon-btn" id="toc-close" aria-label="关闭">
+      <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </header>
+  <div class="mode-switch" id="mode-switch">
+    <button data-mode="op" class="on">章节 + 评论</button>
+    <button data-mode="flow">原帖顺序</button>
+  </div>
+  <div class="scroll" id="toc-list"></div>
+</aside>
+
+<!-- ================= 历史记录 ================= -->
+<div class="drawer-mask" id="hist-mask" hidden></div>
+<aside class="sheet" id="sheet-history" hidden>
+  <div class="sheet-handle"></div>
+  <div class="sheet-body">
+    <div class="sheet-title">阅读历史</div>
+    <div id="hist-list"></div>
+    <div class="btn-row">
+      <button class="btn danger" id="btn-clear-hist">清空历史</button>
+      <button class="btn" id="btn-close-hist">关闭</button>
+    </div>
+    <div class="spacer"></div>
+  </div>
+</aside>
+
+<!-- ================= 设置弹层 ================= -->
+<div class="sheet-mask" id="settings-mask" hidden></div>
+<section class="sheet" id="sheet-settings" hidden>
+  <div class="sheet-handle"></div>
+  <div class="sheet-body">
+    <div class="sheet-title">阅读设置</div>
+
+    <div class="sheet-title mt">外观</div>
+    <div class="row">
+      <span>主题</span>
+      <div class="themes" id="set-theme">
+        <button data-theme="light" class="sw light on"></button>
+        <button data-theme="sepia" class="sw sepia"></button>
+        <button data-theme="green" class="sw green"></button>
+        <button data-theme="dark" class="sw dark"></button>
+      </div>
+    </div>
+    <div class="row">
+      <span>字体</span>
+      <div class="seg" id="set-font">
+        <button data-font="system">系统</button>
+        <button data-font="sans">黑体</button>
+        <button data-font="serif">宋体</button>
+      </div>
+    </div>
+    <div class="field">
+      <label>字号 <span class="val" id="v-fs">17px</span></label>
+      <input type="range" id="set-fs" min="14" max="26" step="1">
+    </div>
+    <div class="field">
+      <label>行距 <span class="val" id="v-lh">1.9</span></label>
+      <input type="range" id="set-lh" min="14" max="26" step="1">
+    </div>
+    <div class="field">
+      <label>段间距 <span class="val" id="v-pg">0.9em</span></label>
+      <input type="range" id="set-pg" min="0" max="20" step="1">
+    </div>
+    <div class="field">
+      <label>正文宽度 <span class="val" id="v-w">舒适</span></label>
+      <input type="range" id="set-w" min="0" max="2" step="1">
+    </div>
+
+    <div class="sheet-title mt">阅读</div>
+    <div class="row">
+      <span>连续阅读（滑到底自动接下一章）</span>
+      <label class="switch"><input type="checkbox" id="set-autoflow"><i></i></label>
+    </div>
+    <div class="row">
+      <span>评论默认展开</span>
+      <label class="switch"><input type="checkbox" id="set-comments"><i></i></label>
+    </div>
+
+    <div class="sheet-title mt">下载与分章</div>
+    <div class="row">
+      <span>短楼自动合并成章</span>
+      <label class="switch"><input type="checkbox" id="set-merge"><i></i></label>
+    </div>
+    <div class="row">
+      <span>发现更新后自动补下</span>
+      <label class="switch"><input type="checkbox" id="set-autoupdate"><i></i></label>
+    </div>
+
+
+    <div class="sheet-title mt">NGA 账号</div>
+    <div class="hint">装在手机上时，直接点下面的「浏览器登录」在应用内登录即可；也可以从电脑浏览器
+      登录 bbs.nga.cn → F12 → 应用 → Cookie，复制 <code>ngaPassportUid</code> 与
+      <code>ngaPassportCid</code>，或整段粘贴。</div>
+    <textarea id="cookie-box" class="input" rows="3" placeholder="整段粘贴 Cookie（自动解析 uid / cid）"></textarea>
+    <div class="grid2">
+      <input id="cfg-uid" class="input" placeholder="ngaPassportUid">
+      <input id="cfg-cid" class="input" placeholder="ngaPassportCid">
+    </div>
+    <input id="cfg-ua" class="input" placeholder="User-Agent（可留空）">
+    <div class="btn-row" id="row-nga-login" style="display:none">
+      <button class="btn" id="btn-nga-login">浏览器登录 NGA（自动获取 Cookie）</button>
+    </div>
+    <div class="btn-row">
+      <button class="btn primary" id="btn-save-cfg">保存</button>
+      <button class="btn" id="btn-test-cfg">测试连接</button>
+    </div>
+    <div class="hint" id="cfg-status"></div>
+
+    <div class="sheet-title mt">数据</div>
+    <div class="btn-row">
+      <button class="btn" id="btn-demo">重新生成演示书</button>
+      <button class="btn danger" id="btn-rebuild">按新规则重排本书章节</button>
+    </div>
+    <button class="btn danger mt" id="btn-clean-tests" style="display:none">清理测试书</button>
+
+    <div id="about-block">
+      <div class="sheet-title mt">关于</div>
+      <div class="hint">点下面的版本号，检查 GitHub 上有没有新版本。</div>
+      <div class="btn-row"><button class="btn" id="row-about"><span id="about-ver">—</span></button></div>
+      <div class="hint" id="about-hint"></div>
+    </div>
+    <div class="spacer"></div>
+  </div>
+</section>
+
+<!-- ================= 添加帖子弹层 ================= -->
+<div class="sheet-mask" id="add-mask" hidden></div>
+<section class="sheet" id="sheet-add" hidden>
+  <div class="sheet-handle"></div>
+  <div class="sheet-body">
+    <div class="sheet-title">添加 NGA 帖子</div>
+    <div class="hint">粘贴帖子链接或 tid；<b>可以一次粘多个</b>（每行一个，或空格分隔），会按顺序一个个下载。</div>
+    <textarea id="add-tid" class="input" rows="3" placeholder="https://bbs.nga.cn/read.php?tid=123456&#10;41989465&#10;https://ngabbs.com/read.php?tid=40811445&page=3"></textarea>
+    <div class="row">
+      <span>只看楼主（不下载评论）</span>
+      <label class="switch"><input type="checkbox" id="add-onlyop"><i></i></label>
+    </div>
+    <div class="row">
+      <span>最多下载页数（0 = 全部）</span>
+      <input id="add-pages" class="input small" inputmode="numeric" value="0">
+    </div>
+    <div class="btn-row">
+      <button class="btn primary" id="btn-do-import">开始下载</button>
+      <button class="btn" id="btn-cancel-import">取消</button>
+    </div>
+    <div class="progress" id="import-progress" hidden><i id="import-fill"></i></div>
+    <div class="hint" id="import-status"></div>
+    <div class="spacer"></div>
+  </div>
+</section>
+
+<!-- ================= 书籍菜单 ================= -->
+<div class="sheet-mask" id="bookmenu-mask" hidden></div>
+<section class="sheet" id="sheet-bookmenu" hidden>
+  <div class="sheet-handle"></div>
+  <div class="sheet-body">
+    <div class="sheet-title" id="bm-title">书籍</div>
+    <button class="menu-item" id="bm-autoflow">连续阅读：关</button>
+    <button class="menu-item" id="bm-update">检查更新（拉取新楼层）</button>
+    <button class="menu-item" id="bm-fixnames">修复名字与头像（不重下正文）</button>
+    <button class="menu-item" id="bm-reload">重新下载整本书…</button>
+    <button class="menu-item" id="bm-rebuild">按当前规则重新分章</button>
+    <button class="menu-item" id="bm-lou">跳到指定楼号…</button>
+    <button class="menu-item" id="bm-extract">把某楼提取成测试书…</button>
+    <button class="menu-item" id="bm-rawdiag">诊断：把本章原始内容写进日志</button>
+    <button class="menu-item" id="bm-settings">阅读设置</button>
+    <button class="menu-item danger" id="bm-delete">从书架删除</button>
+    <div class="spacer"></div>
+  </div>
+</section>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="/core.js"></script>
+  <script src="/app.js" type="module"></script>
+
+<!-- ================= 下载弹层 ================= -->
+<div class="sheet-mask" id="dl-mask" hidden></div>
+<section class="sheet" id="sheet-downloads" hidden>
+  <div class="sheet-handle"></div>
+  <div class="sheet-body">
+    <div class="sheet-title">下载</div>
+    <div class="dl-tabs">
+      <button class="dl-tab on" data-tab="run">正在下载</button>
+      <button class="dl-tab" data-tab="done">已下载完</button>
+    </div>
+    <div class="dl-list" id="dl-list"></div>
+  </div>
+</section>
+
+</body>
+</html>
