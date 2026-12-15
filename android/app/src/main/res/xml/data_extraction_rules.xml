@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ 的云备份/换机迁移都排除凭据；书架正文仍可迁移。 -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="anke/config.json" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="anke/config.json" />
+    </device-transfer>
+</data-extraction-rules>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 一本摊开的书 -->
+    <path
+        android:fillColor="#F7F5F1"
+        android:pathData="M27,31c0,-2.2 1.8,-4 4,-4h15c3,0 5.5,1.6 6.5,3.9c1,-2.3 3.5,-3.9 6.5,-3.9h14c2.2,0 4,1.8 4,4v45c0,2.2 -1.8,4 -4,4h-14c-3,0 -5.5,1.6 -6.5,3.9c-1,-2.3 -3.5,-3.9 -6.5,-3.9h-15c-2.2,0 -4,-1.8 -4,-4z" />
+    <path
+        android:fillColor="#8E5333"
+        android:pathData="M53,31h2v50h-2z" />
+    <path
+        android:strokeColor="#B5734F"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M35,44h11M35,53h11M35,62h8M62,44h11M62,53h11" />
+</vector>
